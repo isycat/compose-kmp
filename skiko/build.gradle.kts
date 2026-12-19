@@ -50,9 +50,9 @@ tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompilationTask<*>>().con
 tasks.matching { it.name.startsWith("compile") && it.name.endsWith("KotlinMetadata") }.configureEach { enabled = false }
 
 val runtimeZip = tasks.register<Zip>("skiaWindowsRuntime") {
-    description = "Packs Skia's Windows DLL and ICU's data for mingwX64 consumers."
+    description = "Packs Skia's Windows DLL, ICU's data, and third-party notices for mingwX64 consumers."
     val directory = skiaWindows ?: return@register
-    from(file("$directory/skiko-windows-x64.dll"), file("$directory/icudtl.dat"))
+    from(file("$directory/skiko-windows-x64.dll"), file("$directory/icudtl.dat"), rootProject.file("THIRD-PARTY-NOTICES.txt"))
     archiveClassifier.set("runtime")
     destinationDirectory.set(layout.buildDirectory.dir("skia-windows-runtime"))
 }
