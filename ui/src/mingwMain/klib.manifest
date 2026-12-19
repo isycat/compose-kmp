@@ -1,0 +1,3 @@
+# The window's Windows libraries (ComposeWindow.mingw.kt): the compositor's frames (DwmFlush) and OpenGL (WGL); every
+# program drawing with Compose links them.
+linkerOpts = -ldwmapi -lopengl32 -lgdi32 -luser32

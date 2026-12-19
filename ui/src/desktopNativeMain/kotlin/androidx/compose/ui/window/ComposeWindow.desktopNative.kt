@@ -1,0 +1,396 @@
+@file:OptIn(InternalComposeUiApi::class)
+
+package androidx.compose.ui.window
+
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.InternalComposeUiApi
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Canvas
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
+import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.graphics.asComposeCanvas
+import androidx.compose.ui.input.key.InternalKeyEvent
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEvent
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.pointer.DesktopNativeWheel
+import androidx.compose.ui.input.pointer.PointerButton
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.PointerKeyboardModifiers
+import androidx.compose.ui.platform.DefaultArchitectureComponentsOwner
+import androidx.compose.ui.platform.FrameRecomposer
+import androidx.compose.ui.platform.PlatformContext
+import androidx.compose.ui.platform.PlatformPrefetchScheduler
+import androidx.compose.ui.platform.WindowInfoImpl
+import androidx.compose.ui.platform.registerSkikoComposeImplementation
+import androidx.compose.ui.scene.CanvasLayersComposeScene
+import androidx.compose.ui.scene.SingleComposeSceneRenderingScope
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.DpSize
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.toDpSize
+import androidx.compose.ui.unit.toSize
+import androidx.compose.ui.util.DesktopNativeMainThread
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.enableSavedStateHandles
+import kotlin.time.TimeSource
+import org.jetbrains.skia.BackendRenderTarget
+import org.jetbrains.skia.Bitmap
+import org.jetbrains.skia.ColorSpace
+import org.jetbrains.skia.DirectContext
+import org.jetbrains.skia.FramebufferFormat
+import org.jetbrains.skia.Surface
+import org.jetbrains.skia.SurfaceColorFormat
+import org.jetbrains.skia.SurfaceOrigin
+
+// Compose's window for the native desktops, written once: the scene, its frames, its input and the main thread's loop.
+// What each system does its own way (its windows, their OpenGL, its events, its refreshes) is behind WindowSystem
+// and SystemWindow, one implementation each: X11 (linuxMain), Win32 (mingwMain).
+
+interface WindowScope {
+    /** The window that [Window] made. */
+    val window: NativeWindow
+}
+
+/** A window of the system's, as [Window] made it. */
+class NativeWindow internal constructor(internal val compose: ComposeNativeWindow) {
+    /** The window's id on the system: an X11 `Window`, a Win32 `HWND`. */
+    val id: ULong get() = compose.system.id
+
+    var title: String
+        get() = compose.title
+        set(value) { compose.setTitle(value) }
+
+    /** Closes the window; [runWindows] returns once no window is left. */
+    fun close() = compose.dispose()
+
+    /** Whether the window is still open: not yet closed. */
+    val isOpen: Boolean get() = !compose.disposed
+}
+
+/**
+ * Opens a window drawing [content] through OpenGL: Compose's macOS Window, for Linux (X11) and Windows (Win32).
+ * [onCloseRequest] runs when the person asks the system to close it; by default the window closes. The program then
+ * runs [runWindows] on its main thread.
+ */
+fun Window(
+    title: String = "ComposeWindow",
+    size: DpSize = DpSize(800.dp, 600.dp),
+    onCloseRequest: WindowScope.() -> Unit = { window.close() },
+    icon: Painter? = null,
+    content: @Composable WindowScope.() -> Unit,
+) {
+    ComposeNativeWindow(title, size, onCloseRequest, content).also { window -> icon?.let(window::setIcon) }
+}
+
+/**
+ * [this] drawn [side] device pixels square, as Compose's desktop Window draws its icon: unpremultiplied ARGB, row by row.
+ */
+internal fun Painter.iconPixels(side: Int): IntArray {
+    val bitmap = ImageBitmap(side, side)
+    val size = Size(side.toFloat(), side.toFloat())
+    CanvasDrawScope().draw(Density(1f), LayoutDirection.Ltr, Canvas(bitmap), size) { with(this@iconPixels) { draw(size) } }
+    return IntArray(side * side).also { bitmap.readPixels(it) }
+}
+
+/**
+ * The main thread's event loop: the system's events, the work Compose and the program queue (DesktopNativeMainThread)
+ * and each window's frames, until no window is left. Where the program paces frames itself ([windowFrames]) it draws
+ * them, through [renderWindows]; else each turn draws the windows that want it.
+ */
+fun runWindows() {
+    while (nativeWindows.isNotEmpty()) {
+        DesktopNativeMainThread.runs()
+        WindowSystem.dispatchEvents()
+        val paced = windowFrames != null
+        if (!paced) for (window in nativeWindows.toList()) window.renderIfNeeded()
+        if ((paced || !windowsWantFrames) && !DesktopNativeMainThread.hasWork && !WindowSystem.hasEvents) {
+            WindowSystem.waitForWork()
+        }
+    }
+}
+
+/**
+ * Told each time a window comes to want a frame, where the program paces the windows' frames itself, as a frame
+ * scheduler does at the screen's refreshes ([atNextRefresh]); it then draws them with [renderWindows]. Unset, each turn of
+ * [runWindows] draws the windows that want a frame.
+ */
+var windowFrames: (() -> Unit)? = null
+
+/**
+ * Where the program runs Compose's prefetch itself (a lazy list composing and measuring the rows it shows next), as a
+ * frame scheduler does in the time between frames: asked once for each window [Window] opens, for that window's.
+ * Unset, no window prefetches.
+ */
+@InternalComposeUiApi
+var windowPrefetch: ((NativeWindow) -> PlatformPrefetchScheduler)? = null
+
+/**
+ * The app's id the system groups its windows by and matches to the app's desktop entry: on X11 each window's class
+ * (WM_CLASS, the entry's StartupWMClass), given as the window opens. Set before the first window opens; null gives none.
+ * Windows groups a process's windows by its program, and macOS by its bundle, so neither reads it.
+ */
+var windowsAppId: String? = null
+
+/** Draws each window that wants a frame; whether one drew. */
+fun renderWindows(): Boolean {
+    var drew = false
+    for (window in nativeWindows.toList()) if (window.renderIfNeeded()) drew = true
+    return drew
+}
+
+/** Whether a window wants a frame: its content changed, or what it shows waits for the next frame. */
+val windowsWantFrames: Boolean get() = nativeWindows.any { it.needsRender }
+
+/**
+ * Calls [onRefresh] once, on the main thread, as the screen starts its next refresh, as the system tells it; false,
+ * calling nothing, where it tells none. A screen asleep tells none: a tenth of a second on, the call comes anyway.
+ */
+fun atNextRefresh(onRefresh: () -> Unit): Boolean = WindowSystem.atNextRefresh(onRefresh)
+
+/** The windows open, in the order they opened. */
+internal val nativeWindows = ArrayList<ComposeNativeWindow>()
+
+/**
+ * What a system does for the windows: its own events, waiting for work, its screen's refreshes, the device pixels per dp
+ * its desktop sets. One object a system (X11, Win32); the main thread alone calls it.
+ */
+internal expect object WindowSystem {
+    /** Device pixels per dp. */
+    val scale: Float
+
+    /** Opens a window of the system's for [owner], [width] by [height] device pixels, not yet shown. */
+    fun open(owner: ComposeNativeWindow, title: String, width: Int, height: Int): SystemWindow
+
+    /** Hands each event the system has waiting to its window. */
+    fun dispatchEvents()
+
+    /** Whether the system has events waiting. */
+    val hasEvents: Boolean
+
+    /** Waits until the system or the main thread's queue has work, or the next refresh asked for is due. */
+    fun waitForWork()
+
+    /** As [androidx.compose.ui.window.atNextRefresh]. */
+    fun atNextRefresh(onRefresh: () -> Unit): Boolean
+}
+
+/** One window of the system's, and its OpenGL context. */
+internal interface SystemWindow {
+    val id: ULong
+    fun setTitle(title: String)
+
+    /** Gives the window [icon], drawn at each size the system shows window icons at ([iconPixels]). */
+    fun setIcon(icon: Painter)
+    fun setPointerIcon(icon: PointerIcon)
+    /** Puts the window on the screen. [drawFirst] draws its first frame, so that it is never seen without one. */
+    fun show(drawFirst: () -> Unit)
+
+    /**
+     * Whether the window's OpenGL is set up. A system may set it up on a thread of its own as the window opens (Win32,
+     * where the driver takes most of the time a window takes to open); until then the window's frames are drawn by the
+     * CPU and shown with [showPixels], and once it is, the window is told to draw again ([ComposeNativeWindow.exposed]).
+     */
+    val openGlReady: Boolean
+
+    /** Shows [pixels], [width] by [height] N32 pixels row by row, as the window's frame. */
+    fun showPixels(pixels: ByteArray, width: Int, height: Int)
+
+    /** Makes the window's OpenGL context the thread's. */
+    fun makeCurrent()
+
+    /** Where the context is new: its swaps return at once, the screen's refreshes pacing the frames ([atNextRefresh]). */
+    fun swapsAtOnce()
+
+    /** Shows the frame drawn. */
+    fun swap()
+
+    /** Closes the window and its context. */
+    fun destroy()
+}
+
+/**
+ * A window's Compose: its scene, drawn through Skia on the window's OpenGL framebuffer; the system's adapter hands it
+ * the window's events, in device pixels.
+ */
+internal class ComposeNativeWindow(
+    title: String,
+    size: DpSize,
+    private val onCloseRequest: WindowScope.() -> Unit,
+    content: @Composable WindowScope.() -> Unit,
+) : WindowScope {
+    override val window = NativeWindow(this)
+    var title = title
+        private set
+    var needsRender = true
+        private set(value) {
+            if (value && !field) windowFrames?.invoke()
+            field = value
+        }
+    var disposed = false
+        private set
+    private var width = (size.width.value * WindowSystem.scale).toInt()
+    private var height = (size.height.value * WindowSystem.scale).toInt()
+
+    private val windowInfo = WindowInfoImpl().apply { isWindowFocused = true }
+    private val archComponentsOwner = DefaultArchitectureComponentsOwner()
+    private val frameRecomposer = FrameRecomposer(DesktopNativeMainThread.dispatcher) { needsRender = true }
+    private val sceneRenderingScope = SingleComposeSceneRenderingScope { needsRender = true }
+    private val emptyContext = PlatformContext.Empty()
+    private val platformContext: PlatformContext = object : PlatformContext by emptyContext {
+        override val windowInfo get() = this@ComposeNativeWindow.windowInfo
+        override val architectureComponentsOwner get() = archComponentsOwner
+        override fun setPointerIcon(pointerIcon: PointerIcon) = system.setPointerIcon(pointerIcon)
+        override val prefetchScheduler = windowPrefetch?.invoke(window) ?: emptyContext.prefetchScheduler
+    }
+    init {
+        // Compose's Skia implementations of its graphics and text, as Compose's own windows register them (macOS's).
+        registerSkikoComposeImplementation()
+    }
+
+    private val scene = CanvasLayersComposeScene(
+        frameRecomposer = frameRecomposer,
+        platformContext = platformContext,
+        invalidateLayout = sceneRenderingScope::onSceneInvalidation,
+        invalidateDraw = sceneRenderingScope::onSceneInvalidation,
+    )
+    internal val system: SystemWindow = WindowSystem.open(this, title, width, height)
+    private var context: DirectContext? = null
+    private var surface: Surface? = null
+    private var target: BackendRenderTarget? = null
+    private val start = TimeSource.Monotonic.markNow()
+
+    init {
+        nativeWindows += this
+        scene.density = Density(WindowSystem.scale)
+        scene.size = IntSize(width, height)
+        scene.setContent { content() }
+        archComponentsOwner.enableSavedStateHandles()
+        archComponentsOwner.lifecycle.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+        // Shown with its first frame drawn: a window shown before it has one is blank until it does.
+        system.show { renderIfNeeded() }
+    }
+
+    fun setTitle(value: String) {
+        title = value
+        system.setTitle(value)
+    }
+
+    fun setIcon(icon: Painter) = system.setIcon(icon)
+
+    fun dispose() {
+        if (disposed) return
+        disposed = true
+        nativeWindows -= this
+        archComponentsOwner.lifecycle.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
+        archComponentsOwner.viewModelStore.clear()
+        scene.close()
+        frameRecomposer.close()
+        system.makeCurrent()
+        surface?.close()
+        target?.close()
+        context?.close()
+        system.destroy()
+    }
+
+    /** Draws the window where it wants a frame; whether it drew. */
+    fun renderIfNeeded(): Boolean {
+        if (!needsRender || disposed || width <= 0 || height <= 0) return false
+        needsRender = false
+        if (context == null && !system.openGlReady) {
+            val bitmap = Bitmap()
+            try {
+                bitmap.allocN32Pixels(width, height)
+                draw(org.jetbrains.skia.Canvas(bitmap))
+                system.showPixels(bitmap.readPixels() ?: error("Skia read no pixels from the window's frame"), width, height)
+            } finally {
+                bitmap.close()
+            }
+            return true
+        }
+        system.makeCurrent()
+        val context = context ?: DirectContext.makeGL().also {
+            context = it
+            system.swapsAtOnce()
+        }
+        val surface = surface ?: run {
+            val target = BackendRenderTarget.makeGL(width, height, 0, 8, 0, FramebufferFormat.GR_GL_RGBA8)
+            this.target = target
+            Surface.makeFromBackendRenderTarget(context, target, SurfaceOrigin.BOTTOM_LEFT, SurfaceColorFormat.RGBA_8888, ColorSpace.sRGB)
+                ?.also { surface = it } ?: error("Skia made no surface for the window's OpenGL framebuffer")
+        }
+        draw(surface.canvas)
+        context.flush()
+        system.swap()
+        return true
+    }
+
+    /** The scene's frame drawn on [canvas]. */
+    private fun draw(canvas: org.jetbrains.skia.Canvas) {
+        canvas.clear(0)
+        val size = IntSize(width, height)
+        windowInfo.containerSize = size
+        windowInfo.containerDpSize = size.toSize().toDpSize(scene.density)
+        with(sceneRenderingScope) {
+            scene.render(frameRecomposer, canvas.asComposeCanvas(), start.elapsedNow().inWholeNanoseconds)
+        }
+    }
+
+    /** The window's content was lost: it draws again. */
+    fun exposed() {
+        needsRender = true
+    }
+
+    /** The window is now [w] by [h] device pixels. */
+    fun resized(w: Int, h: Int) {
+        if (w == width && h == height) return
+        width = w
+        height = h
+        surface?.close(); surface = null
+        target?.close(); target = null
+        scene.size = IntSize(w, h)
+        needsRender = true
+    }
+
+    /** The person asked the system to close the window. */
+    fun closeRequested() = onCloseRequest()
+
+    fun focused(focused: Boolean) {
+        windowInfo.isWindowFocused = focused
+    }
+
+    fun pointer(type: PointerEventType, x: Float, y: Float, modifiers: PointerKeyboardModifiers, button: PointerButton? = null) {
+        scene.sendPointerEvent(eventType = type, position = Offset(x, y), keyboardModifiers = modifiers, button = button)
+    }
+
+    /** A wheel turned by [delta] steps (positive: down, right), each [lines] lines, unless [byPage]. */
+    fun wheel(x: Float, y: Float, delta: Offset, modifiers: PointerKeyboardModifiers, lines: Int, byPage: Boolean = false, precise: Boolean = false) {
+        scene.sendPointerEvent(
+            eventType = PointerEventType.Scroll,
+            position = Offset(x, y),
+            scrollDelta = delta,
+            keyboardModifiers = modifiers,
+            nativeEvent = DesktopNativeWheel(scrollAmount = lines, byPage = byPage, precise = precise),
+        )
+    }
+
+    /** A key pressed or released; [codePoint] the character it types, 0 where none. */
+    fun key(key: Key, pressed: Boolean, codePoint: Int, modifiers: PointerKeyboardModifiers) {
+        scene.sendKeyEvent(
+            KeyEvent(
+                InternalKeyEvent(
+                    key = key,
+                    type = if (pressed) KeyEventType.KeyDown else KeyEventType.KeyUp,
+                    codePoint = codePoint,
+                    modifiers = modifiers,
+                    nativeEvent = null,
+                )
+            )
+        )
+    }
+}

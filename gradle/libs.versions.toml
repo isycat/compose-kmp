@@ -1,0 +1,4 @@
+[versions]
+kotlin = "2.4.21"
+compose = "1.13.0"
+skiko = "0.156.1"

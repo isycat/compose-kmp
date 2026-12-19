@@ -1,0 +1,6 @@
+# Linux windows: Xlib, its keyboard extension and cursors, and GLX, from the Linux desktop's libraries
+# (ditto.gradle.LinuxLibraries).
+package = androidx.compose.ui.platform.x11
+headers = X11/Xlib.h X11/Xutil.h X11/XKBlib.h X11/keysym.h X11/cursorfont.h X11/Xatom.h GL/glx.h
+headerFilter = X11/** GL/**
+linkerOpts = -lX11 -l:libGL.so.1

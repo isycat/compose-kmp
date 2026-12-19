@@ -1,0 +1,12 @@
+# The screen's refreshes on Linux: X11's Present extension over the display's own XCB connection, from the Linux desktop's
+# libraries (ditto.gradle.LinuxLibraries), which carry libxcb-present but not xcb/present.h: the few entry points the
+# window loop takes are declared below, as present.h declares them (xcb-proto's present.xml).
+package = androidx.compose.ui.platform.present
+headers = xcb/xcb.h xcb/xcbext.h
+headerFilter = xcb/**
+linkerOpts = -l:libX11-xcb.so.1 -lxcb -l:libxcb-present.so.0
+---
+xcb_connection_t *XGetXCBConnection(void *dpy);
+extern xcb_extension_t xcb_present_id;
+xcb_void_cookie_t xcb_present_select_input(xcb_connection_t *c, uint32_t eid, uint32_t window, uint32_t event_mask);
+xcb_void_cookie_t xcb_present_notify_msc(xcb_connection_t *c, uint32_t window, uint32_t serial, uint64_t target_msc, uint64_t divisor, uint64_t remainder);

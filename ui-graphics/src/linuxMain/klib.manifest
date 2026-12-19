@@ -1,0 +1,2 @@
+# Skia (skiko) finds fonts through fontconfig on Linux: every program drawing with Compose links it.
+linkerOpts = -lfontconfig

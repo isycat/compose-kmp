@@ -1,0 +1,605 @@
+@file:OptIn(ExperimentalForeignApi::class)
+
+package androidx.compose.ui.window
+
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.keyOfVirtualKey
+import androidx.compose.ui.input.pointer.PointerButton
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.input.pointer.PointerKeyboardModifiers
+import androidx.compose.ui.input.pointer.SystemPointerIcon
+import androidx.compose.ui.platform.Win32Clipboard
+import androidx.compose.ui.platform.systemClipboard
+import androidx.compose.ui.util.DesktopNativeMainThread
+import kotlin.coroutines.EmptyCoroutineContext
+import kotlin.native.concurrent.FutureState
+import kotlin.native.concurrent.TransferMode
+import kotlin.native.concurrent.Worker
+import kotlinx.cinterop.*
+import kotlinx.coroutines.Runnable
+import platform.opengl32.GL_UNSIGNED_BYTE
+import platform.opengl32.glReadPixels
+import platform.windows.*
+
+// The windows of the Windows desktop (Win32), drawn through OpenGL (WGL): Compose's native window
+// (ComposeWindow.desktopNative.kt) as Win32 does it.
+
+internal actual object WindowSystem {
+    actual val scale: Float get() = Win32.scale
+
+    actual fun open(owner: ComposeNativeWindow, title: String, width: Int, height: Int): SystemWindow =
+        Win32SystemWindow(owner, title, width, height)
+
+    actual fun dispatchEvents() = memScoped {
+        val message = alloc<MSG>()
+        val next = alloc<MSG>()
+        while (PeekMessageW(message.ptr, null, 0u, 0u, PM_REMOVE.toUInt()) != 0) {
+            val type = message.message.toInt()
+            if (type == WM_KEYDOWN || type == WM_SYSKEYDOWN) {
+                // The characters the key types: TranslateMessage queues them right behind it, so its press carries
+                // them, as Compose reads a key press (its code point).
+                TranslateMessage(message.ptr)
+                var high = 0
+                var codePoint = 0
+                while (PeekMessageW(next.ptr, message.hwnd, WM_CHAR.toUInt(), WM_CHAR.toUInt(), PM_REMOVE.toUInt()) != 0) {
+                    val unit = next.wParam.toInt()
+                    when {
+                        unit in 0xd800..0xdbff -> high = unit
+                        unit in 0xdc00..0xdfff && high != 0 -> codePoint = 0x10000 + ((high - 0xd800) shl 10) + (unit - 0xdc00)
+                        else -> codePoint = unit
+                    }
+                }
+                Win32.typed = codePoint
+            }
+            DispatchMessageW(message.ptr)
+            Win32.typed = 0
+        }
+    }
+
+    actual val hasEvents: Boolean get() = memScoped {
+        PeekMessageW(alloc<MSG>().ptr, null, 0u, 0u, PM_NOREMOVE.toUInt()) != 0
+    }
+
+    actual fun waitForWork() {
+        memScoped {
+            val handles = allocArray<HANDLEVar>(1)
+            handles[0] = Win32.wakeEvent
+            MsgWaitForMultipleObjectsEx(1u, handles, INFINITE, QS_ALLINPUT.toUInt(), MWMO_INPUTAVAILABLE.toUInt())
+        }
+    }
+
+    actual fun atNextRefresh(onRefresh: () -> Unit): Boolean {
+        Win32.refreshes.ask(onRefresh)
+        return true
+    }
+}
+
+internal object Win32 {
+    val instance: HINSTANCE? = GetModuleHandleW(null)
+
+    /** Set as a key press is handed to its window: the character it typed, 0 where none. */
+    var typed = 0
+
+    val windows = HashMap<Long, Win32SystemWindow>()
+
+    /** Signalled when work is queued for the main thread from any thread ([DesktopNativeMainThread.wake]). */
+    val wakeEvent: HANDLE = CreateEventW(null, 0, 0, null) ?: error("CreateEventW failed")
+
+    /** Device pixels per dp: the desktop's scale for the program, which says it draws at the monitors' own. */
+    val scale: Float
+
+    private const val CLASS_NAME = "ComposeNativeWindow"
+
+    init {
+        DesktopNativeMainThread.wake = { SetEvent(wakeEvent) }
+        // Per-monitor scaling (DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2): the program draws at each monitor's own,
+        // the system does not stretch its pictures.
+        user32("SetProcessDpiAwarenessContext")?.reinterpret<CFunction<(COpaquePointer?) -> Int>>()?.invoke((-4L).toCPointer())
+        scale = systemDpi().toFloat() / 96f
+        memScoped {
+            val windowClass = alloc<WNDCLASSEXW>()
+            windowClass.cbSize = sizeOf<WNDCLASSEXW>().convert()
+            windowClass.style = (CS_OWNDC or CS_HREDRAW or CS_VREDRAW).convert()
+            windowClass.lpfnWndProc = staticCFunction(::windowProcedure)
+            windowClass.hInstance = instance
+            windowClass.hCursor = LoadCursorW(null, IDC_ARROW)
+            windowClass.lpszClassName = CLASS_NAME.wcstr.ptr
+            if (RegisterClassExW(windowClass.ptr) == 0.toUShort()) error("RegisterClassExW failed: ${GetLastError()}")
+        }
+    }
+
+    /** The clipboard's window: a message-only one, which Windows needs to own what the program copies. */
+    private val clipboardWindow: HWND = CreateWindowExW(
+        0u, CLASS_NAME, "", 0u, 0, 0, 0, 0, (-3L).toCPointer(), null, instance, null,
+    ) ?: error("CreateWindowExW failed for the clipboard's window: ${GetLastError()}")
+
+    val clipboard = Win32Clipboard(clipboardWindow).also { if (systemClipboard == null) systemClipboard = it }
+
+    val refreshes = Refreshes()
+
+    fun createWindow(title: String, width: Int, height: Int): HWND = memScoped {
+        val style = WS_OVERLAPPEDWINDOW.toUInt()
+        // The window's outer size for a client area of [width] by [height] device pixels.
+        val rect = alloc<RECT>()
+        rect.left = 0
+        rect.top = 0
+        rect.right = width
+        rect.bottom = height
+        val forDpi = user32("AdjustWindowRectExForDpi")?.reinterpret<CFunction<(CPointer<RECT>, UInt, Int, UInt, UInt) -> Int>>()
+        if (forDpi != null) forDpi(rect.ptr, style, 0, 0u, systemDpi()) else AdjustWindowRectEx(rect.ptr, style, 0, 0u)
+        CreateWindowExW(
+            0u, CLASS_NAME, title, style, CW_USEDEFAULT, CW_USEDEFAULT, rect.right - rect.left, rect.bottom - rect.top,
+            null, null, instance, null,
+        ) ?: error("CreateWindowExW failed: ${GetLastError()}")
+    }
+
+    /**
+     * user32's function [name], where this Windows has it: those of Windows 10 (per-monitor scaling) are looked up, as
+     * the C library headers Kotlin/Native reads them from stop at Windows 7.
+     */
+    private fun user32(name: String): CPointer<CFunction<*>>? =
+        GetProcAddress(GetModuleHandleW("user32.dll"), name)?.reinterpret()
+
+    /** The desktop's dots per inch for the program (GetDpiForSystem); before Windows 10, the screen's. */
+    private fun systemDpi(): UInt {
+        user32("GetDpiForSystem")?.reinterpret<CFunction<() -> UInt>>()?.let { return it() }
+        val screen = GetDC(null)
+        val dpi = GetDeviceCaps(screen, LOGPIXELSX)
+        ReleaseDC(null, screen)
+        return dpi.toUInt()
+    }
+
+    /** Whether the person chose light for programs (Settings, Colours); light too where Windows says nothing. */
+    fun light(): Boolean = memScoped {
+        val value = alloc<DWORDVar>()
+        val size = alloc<DWORDVar>()
+        size.value = sizeOf<DWORDVar>().convert()
+        val read = RegGetValueW(
+            HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "AppsUseLightTheme",
+            RRF_RT_REG_DWORD.toUInt(), null, value.ptr, size.ptr,
+        )
+        read != ERROR_SUCCESS || value.value != 0u
+    }
+
+    private val setWindowAttribute: CPointer<CFunction<(HWND?, UInt, COpaquePointer?, UInt) -> Int>>? by lazy {
+        LoadLibraryW("dwmapi.dll")?.let { GetProcAddress(it, "DwmSetWindowAttribute") }?.reinterpret()
+    }
+
+    /** DwmSetWindowAttribute with a BOOL; whether Windows took it. */
+    fun attribute(hwnd: HWND, name: Int, on: Boolean): Boolean = memScoped {
+        val set = setWindowAttribute ?: return false
+        val value = alloc<IntVar>()
+        value.value = if (on) 1 else 0
+        set(hwnd, name.toUInt(), value.ptr, sizeOf<IntVar>().convert()) == 0
+    }
+
+    const val DWMWA_CLOAK = 13
+    const val DWMWA_USE_IMMERSIVE_DARK_MODE = 20
+
+    fun cursor(icon: PointerIcon): HCURSOR? = LoadCursorW(
+        null,
+        when ((icon as? SystemPointerIcon)?.name) {
+            "text" -> IDC_IBEAM
+            "pointer" -> IDC_HAND
+            "crosshair" -> IDC_CROSS
+            "ew-resize" -> IDC_SIZEWE
+            "ns-resize" -> IDC_SIZENS
+            else -> IDC_ARROW
+        },
+    )
+
+    /** Lines a wheel step scrolls, as the person set it (SPI_GETWHEELSCROLLLINES); a page where they chose pages. */
+    fun wheelLines(): UInt = memScoped {
+        val lines = alloc<UIntVar>()
+        lines.value = 3u
+        SystemParametersInfoW(SPI_GETWHEELSCROLLLINES.toUInt(), 0u, lines.ptr, 0u)
+        lines.value
+    }
+}
+
+/**
+ * The screen's refreshes, as the desktop's compositor (DWM) tells them: a thread of its own waits for the compositor's
+ * next frame (DwmFlush) each time one is asked for, and hands the call to the main thread.
+ */
+internal class Refreshes {
+    private val worker = Worker.start(name = "Refreshes")
+    private var waiting = false
+    private var onRefresh: (() -> Unit)? = null
+
+    fun ask(onRefresh: () -> Unit) {
+        this.onRefresh = onRefresh
+        if (waiting) return
+        waiting = true
+        worker.execute(TransferMode.SAFE, { this }) { refreshes ->
+            // Where the compositor tells none (a screen asleep), a tenth of a second stands in for it.
+            if (DwmFlush() != 0) Sleep(100u)
+            DesktopNativeMainThread.dispatcher.dispatch(EmptyCoroutineContext, Runnable { refreshes.refreshed() })
+        }
+    }
+
+    private fun refreshed() {
+        waiting = false
+        val call = onRefresh ?: return
+        onRefresh = null
+        call()
+    }
+}
+
+/** [icon] [side] pixels square as a Windows icon: a 32-bit top-down colour bitmap with its alpha, and an empty mask. */
+private fun iconOf(icon: Painter, side: Int): HICON? = memScoped {
+    val pixels = icon.iconPixels(side)
+    val header = alloc<BITMAPV5HEADER>().apply {
+        bV5Size = sizeOf<BITMAPV5HEADER>().toUInt()
+        bV5Width = side
+        bV5Height = -side
+        bV5Planes = 1u
+        bV5BitCount = 32u
+        bV5Compression = BI_BITFIELDS.toUInt()
+        bV5RedMask = 0x00ff0000u
+        bV5GreenMask = 0x0000ff00u
+        bV5BlueMask = 0x000000ffu
+        bV5AlphaMask = 0xff000000u.toUInt()
+    }
+    val bits = alloc<COpaquePointerVar>()
+    val screen = GetDC(null)
+    val color = CreateDIBSection(screen, header.ptr.reinterpret(), DIB_RGB_COLORS.toUInt(), bits.ptr, null, 0u)
+    ReleaseDC(null, screen)
+    if (color == null) return@memScoped null
+    // Each pixel as ARGB in a little-endian int: B, G, R, A in memory, as the masks above say.
+    pixels.usePinned { platform.posix.memcpy(bits.value, it.addressOf(0), (pixels.size * 4).convert()) }
+    val mask = CreateBitmap(side, side, 1u, 1u, null)
+    val info = alloc<ICONINFO>().apply {
+        fIcon = TRUE
+        hbmColor = color
+        hbmMask = mask
+    }
+    val made = CreateIconIndirect(info.ptr)
+    DeleteObject(color)
+    DeleteObject(mask)
+    made
+}
+
+/**
+ * [hwnd]'s OpenGL, set up on a thread of its own: its pixel format, its context, and the driver's work as the context is
+ * first made current. That is most of the time a window takes to open, the driver loading and checking its libraries,
+ * and the window meanwhile shows frames the CPU draws. Once it is set up, the main thread hears of it
+ * ([Win32SystemWindow.openGlSetUp]); [context] waits for it.
+ */
+private class OpenGlSetup(hwnd: HWND, dc: HDC) {
+    private class Made(val context: Long, val error: String?)
+
+    private val worker = Worker.start(name = "OpenGL setup")
+    private val made = worker.execute(TransferMode.SAFE, { hwnd.rawValue.toLong() to dc.rawValue.toLong() }) { (window, address) ->
+        val made = setUp(address.toCPointer<HDC__>()!!)
+        DesktopNativeMainThread.dispatcher.dispatch(EmptyCoroutineContext, Runnable { Win32.windows[window]?.openGlSetUp() })
+        made
+    }
+
+    /** Whether the context is made. */
+    val ready: Boolean get() = made.state == FutureState.COMPUTED
+
+    fun context(): HGLRC {
+        val made = made.result
+        worker.requestTermination()
+        return made.context.toCPointer() ?: error(made.error!!)
+    }
+
+    private companion object {
+        fun setUp(dc: HDC): Made {
+            memScoped {
+                val format = alloc<PIXELFORMATDESCRIPTOR>()
+                format.nSize = sizeOf<PIXELFORMATDESCRIPTOR>().convert()
+                format.nVersion = 1u
+                format.dwFlags = (PFD_DRAW_TO_WINDOW or PFD_SUPPORT_OPENGL or PFD_DOUBLEBUFFER).convert()
+                format.iPixelType = PFD_TYPE_RGBA.convert()
+                format.cColorBits = 32u
+                format.cAlphaBits = 8u
+                format.cDepthBits = 24u
+                format.cStencilBits = 8u
+                format.iLayerType = PFD_MAIN_PLANE.convert()
+                val chosen = ChoosePixelFormat(dc, format.ptr)
+                if (chosen == 0 || SetPixelFormat(dc, chosen, format.ptr) == 0) {
+                    return Made(0, "The window's device offers no OpenGL pixel format with 8-bit colour and stencil: ${GetLastError()}")
+                }
+            }
+            val gl = wglCreateContext(dc) ?: return Made(0, "No OpenGL context for the window: ${GetLastError()}")
+            // The driver readies the context as it is first made current; the main thread then takes it over.
+            wglMakeCurrent(dc, gl)
+            wglMakeCurrent(null, null)
+            return Made(gl.rawValue.toLong(), null)
+        }
+    }
+}
+
+private fun windowProcedure(hwnd: HWND?, message: UINT, wParam: WPARAM, lParam: LPARAM): LRESULT {
+    val window = Win32.windows[hwnd.rawValue.toLong()] ?: return DefWindowProcW(hwnd, message, wParam, lParam)
+    return window.handle(message.toInt(), wParam, lParam) ?: DefWindowProcW(hwnd, message, wParam, lParam)
+}
+
+internal class Win32SystemWindow(
+    private val owner: ComposeNativeWindow,
+    title: String,
+    width: Int,
+    height: Int,
+) : SystemWindow {
+    private val hwnd: HWND = Win32.createWindow(title, width, height)
+    private val dc: HDC = GetDC(hwnd) ?: error("GetDC failed: ${GetLastError()}")
+    private val openGl = OpenGlSetup(hwnd, dc)
+    private var gl: HGLRC? = null
+    private var cursor: HCURSOR? = LoadCursorW(null, IDC_ARROW)
+    private var tracking = false
+    private var drawn = false
+    private var cloaked = false
+    private var drewByCpu = false
+    private var lastX = 0f
+    private var lastY = 0f
+    override val id: ULong = hwnd.rawValue.toLong().toULong()
+
+    init {
+        // Its frame dark or light as the person's programs are, until the program colours it.
+        Win32.attribute(hwnd, Win32.DWMWA_USE_IMMERSIVE_DARK_MODE, !Win32.light())
+        Win32.windows[hwnd.rawValue.toLong()] = this
+    }
+
+    /**
+     * Cloaked (DWMWA_CLOAK) until its first frame is on it, so what was on the screen before (a launcher's splash) stays
+     * until the window appears whole. A window shown before it has a frame shows blank.
+     */
+    override fun show(drawFirst: () -> Unit) {
+        cloaked = Win32.attribute(hwnd, Win32.DWMWA_CLOAK, true)
+        ShowWindow(hwnd, SW_SHOWNORMAL)
+        UpdateWindow(hwnd)
+        drawFirst()
+        // Where nothing drew (no size to draw at).
+        uncloak()
+    }
+
+    private fun uncloak() {
+        if (!cloaked) return
+        cloaked = false
+        Win32.attribute(hwnd, Win32.DWMWA_CLOAK, false)
+    }
+
+    /**
+     * The frame drawn and not yet swapped, painted into the window with GDI. The graphics card's swap of a window shown
+     * nowhere may not reach it, or reaches it late; what GDI paints is on the window when the window appears.
+     */
+    private fun paintFrame(): Unit = memScoped {
+        val area = alloc<RECT>()
+        GetClientRect(hwnd, area.ptr)
+        val width = area.right
+        val height = area.bottom
+        if (width <= 0 || height <= 0) return
+        val pixels = allocArray<ByteVar>(width * height * 4)
+        glReadPixels(0, 0, width, height, GL_BGRA.toUInt(), GL_UNSIGNED_BYTE.toUInt(), pixels)
+        // Rows from the bottom up, as OpenGL reads them.
+        paint(dc, pixels, width, height, topDown = false)
+    }
+
+    /** [pixels], [width] by [height] in a bitmap's order of the colours (BGRA), painted on the window through [target]. */
+    private fun paint(target: HDC, pixels: CPointer<ByteVar>, width: Int, height: Int, topDown: Boolean) = memScoped {
+        val info = alloc<BITMAPINFO>()
+        info.bmiHeader.biSize = sizeOf<BITMAPINFOHEADER>().convert()
+        info.bmiHeader.biWidth = width
+        // A bitmap of negative height has its first row at the top.
+        info.bmiHeader.biHeight = if (topDown) -height else height
+        info.bmiHeader.biPlanes = 1u
+        info.bmiHeader.biBitCount = 32u
+        info.bmiHeader.biCompression = BI_RGB.toUInt()
+        SetDIBitsToDevice(target, 0, 0, width.toUInt(), height.toUInt(), 0, 0, 0u, height.toUInt(), pixels, info.ptr, DIB_RGB_COLORS.toUInt())
+        GdiFlush()
+    }
+
+    /**
+     * Fills the window in the system's dark or light colour: what shows where a window must be seen before its first
+     * frame (where Windows would not cloak it).
+     */
+    private fun fill(dc: HDC) = memScoped {
+        val area = alloc<RECT>()
+        GetClientRect(hwnd, area.ptr)
+        // COLORREFs: the windows' background of Windows' light and dark modes.
+        val brush = CreateSolidBrush(if (Win32.light()) 0x00f3f3f3u else 0x00202020u)
+        FillRect(dc, area.ptr, brush)
+        DeleteObject(brush)
+    }
+
+    override fun setTitle(title: String) {
+        SetWindowTextW(hwnd, title)
+    }
+
+    /** The title bar's and the taskbar's icons (WM_SETICON): [icon] drawn at the sizes the system shows them at. */
+    override fun setIcon(icon: Painter) {
+        for ((kind, metric) in listOf(ICON_BIG to SM_CXICON, ICON_SMALL to SM_CXSMICON)) {
+            val made = iconOf(icon, GetSystemMetrics(metric).coerceAtLeast(16)) ?: continue
+            val old = SendMessageW(hwnd, WM_SETICON.toUInt(), kind.toULong(), made.rawValue.toLong())
+            old.toCPointer<HICON__>()?.let(::DestroyIcon)
+        }
+    }
+
+    override fun setPointerIcon(icon: PointerIcon) {
+        cursor = Win32.cursor(icon)
+        SetCursor(cursor)
+    }
+
+    override val openGlReady: Boolean get() = gl != null || openGl.ready
+
+    /** The window's OpenGL is set up: where the CPU drew its frames until now, it draws again, through OpenGL. */
+    fun openGlSetUp() {
+        if (drewByCpu) owner.exposed()
+    }
+
+    /**
+     * [pixels] painted on the window with GDI, through a DC of its own: the window's is OpenGL's, which another thread
+     * may be setting up. Where the window is still cloaked, it is then shown.
+     */
+    override fun showPixels(pixels: ByteArray, width: Int, height: Int) {
+        val screen = GetDCEx(hwnd, null, DCX_CACHE.toUInt()) ?: error("GetDCEx failed: ${GetLastError()}")
+        pixels.usePinned { paint(screen, it.addressOf(0), width, height, topDown = true) }
+        ReleaseDC(hwnd, screen)
+        if (cloaked) {
+            DwmFlush()
+            uncloak()
+        }
+        drawn = true
+        drewByCpu = true
+    }
+
+    override fun makeCurrent() {
+        wglMakeCurrent(dc, context())
+    }
+
+    private fun context(): HGLRC = gl ?: openGl.context().also { gl = it }
+
+    /**
+     * The window's swaps return at once (swap interval 0): the compositor's frames pace its frames ([atNextRefresh]), and
+     * a swap that also waited for one would make each frame wait two. WGL_EXT_swap_control; without it the driver's
+     * own interval stands.
+     */
+    override fun swapsAtOnce() {
+        val set = wglGetProcAddress("wglSwapIntervalEXT") ?: return
+        set.reinterpret<CFunction<(Int) -> Int>>()(0)
+    }
+
+    override fun swap() {
+        if (cloaked) {
+            // The first frame: painted on the window, taken by the compositor, the window shown, and then swapped.
+            paintFrame()
+            DwmFlush()
+            uncloak()
+        }
+        SwapBuffers(dc)
+        drawn = true
+    }
+
+    override fun destroy() {
+        Win32.windows.remove(hwnd.rawValue.toLong())
+        wglMakeCurrent(null, null)
+        wglDeleteContext(context())
+        ReleaseDC(hwnd, dc)
+        DestroyWindow(hwnd)
+    }
+
+    /** Handles [message]; null where the system's default handling stands. */
+    fun handle(message: Int, wParam: WPARAM, lParam: LPARAM): LRESULT? {
+        when (message) {
+            WM_PAINT -> memScoped {
+                val paint = alloc<PAINTSTRUCT>()
+                BeginPaint(hwnd, paint.ptr)
+                EndPaint(hwnd, paint.ptr)
+                owner.exposed()
+            }
+            // Once it has drawn a frame, its frames cover it, and erasing would only flicker.
+            WM_ERASEBKGND -> {
+                if (!drawn) wParam.toLong().toCPointer<HDC__>()?.let(::fill)
+                return 1
+            }
+            WM_SIZE -> if (wParam.toInt() != SIZE_MINIMIZED) owner.resized(low(lParam), high(lParam))
+            WM_CLOSE -> owner.closeRequested()
+            WM_SETFOCUS -> owner.focused(true)
+            WM_KILLFOCUS -> owner.focused(false)
+            WM_SETCURSOR -> if (low(lParam) == HTCLIENT) SetCursor(cursor) else return null
+            // Alt alone opens no menu: the window has none, and its keys are the program's.
+            WM_SYSCOMMAND -> if (wParam.toInt() and 0xfff0 == SC_KEYMENU) return 0 else return null
+            WM_MOUSEMOVE -> {
+                val x = signedLow(lParam).toFloat()
+                val y = signedHigh(lParam).toFloat()
+                if (!tracking) {
+                    memScoped {
+                        val track = alloc<TRACKMOUSEEVENT>()
+                        track.cbSize = sizeOf<TRACKMOUSEEVENT>().convert()
+                        track.dwFlags = TME_LEAVE.toUInt()
+                        track.hwndTrack = hwnd
+                        TrackMouseEvent(track.ptr)
+                    }
+                    tracking = true
+                    owner.pointer(PointerEventType.Enter, x, y, modifiers())
+                }
+                lastX = x
+                lastY = y
+                owner.pointer(PointerEventType.Move, x, y, modifiers())
+            }
+            WM_MOUSELEAVE -> {
+                tracking = false
+                owner.pointer(PointerEventType.Exit, lastX, lastY, modifiers())
+            }
+            WM_LBUTTONDOWN, WM_LBUTTONUP -> button(message == WM_LBUTTONDOWN, PointerButton.Primary, wParam, lParam)
+            WM_RBUTTONDOWN, WM_RBUTTONUP -> button(message == WM_RBUTTONDOWN, PointerButton.Secondary, wParam, lParam)
+            WM_MBUTTONDOWN, WM_MBUTTONUP -> button(message == WM_MBUTTONDOWN, PointerButton.Tertiary, wParam, lParam)
+            WM_XBUTTONDOWN, WM_XBUTTONUP -> {
+                button(message == WM_XBUTTONDOWN, if (high(wParam.toLong()) == XBUTTON1) PointerButton.Back else PointerButton.Forward, wParam, lParam)
+                return 1
+            }
+            WM_MOUSEWHEEL, WM_MOUSEHWHEEL -> wheel(message == WM_MOUSEHWHEEL, wParam, lParam)
+            WM_KEYDOWN, WM_SYSKEYDOWN, WM_KEYUP, WM_SYSKEYUP -> {
+                val pressed = message == WM_KEYDOWN || message == WM_SYSKEYDOWN
+                val scanCode = ((lParam shr 16) and 0xff).toInt()
+                val extended = (lParam shr 24) and 1L != 0L
+                owner.key(keyOfVirtualKey(wParam.toInt(), scanCode, extended), pressed, if (pressed) Win32.typed else 0, modifiers())
+                // The system's own keys (Alt+F4, Alt+Space) still act.
+                return if (message == WM_SYSKEYDOWN || message == WM_SYSKEYUP) null else 0
+            }
+            // A character no key press carried (an input method's, another program's): typed as it comes.
+            WM_CHAR -> {
+                val unit = wParam.toInt()
+                if (unit !in 0xd800..0xdfff) {
+                    owner.key(Key.Unknown, true, unit, modifiers())
+                    owner.key(Key.Unknown, false, 0, modifiers())
+                }
+            }
+            else -> return null
+        }
+        return 0
+    }
+
+    private fun button(pressed: Boolean, button: PointerButton, wParam: WPARAM, lParam: LPARAM) {
+        // The window keeps the pointer while a button is held, so the release comes to it wherever it is.
+        if (pressed) SetCapture(hwnd) else if (wParam.toInt() and HELD_BUTTONS == 0) ReleaseCapture()
+        owner.pointer(
+            if (pressed) PointerEventType.Press else PointerEventType.Release,
+            signedLow(lParam).toFloat(), signedHigh(lParam).toFloat(), modifiers(), button,
+        )
+    }
+
+    private fun wheel(horizontal: Boolean, wParam: WPARAM, lParam: LPARAM) = memScoped {
+        // A wheel's position is the screen's; its delta is in 120ths of a step, up (vertical) and right (horizontal) positive.
+        val point = alloc<POINT>()
+        point.x = signedLow(lParam)
+        point.y = signedHigh(lParam)
+        ScreenToClient(hwnd, point.ptr)
+        val steps = (wParam.toLong() shr 16).toShort() / 120f
+        val lines = Win32.wheelLines()
+        val byPage = lines == WHEEL_PAGESCROLL
+        owner.wheel(
+            point.x.toFloat(), point.y.toFloat(), if (horizontal) Offset(steps, 0f) else Offset(0f, -steps), modifiers(),
+            lines = if (byPage) 1 else lines.toInt(), byPage = byPage, precise = true,
+        )
+    }
+
+    private fun modifiers() = PointerKeyboardModifiers(
+        isCtrlPressed = held(VK_CONTROL),
+        isMetaPressed = held(VK_LWIN) || held(VK_RWIN),
+        isAltPressed = held(VK_MENU),
+        isShiftPressed = held(VK_SHIFT),
+        // AltGr: the right Alt with the left Ctrl Windows sends with it, as its own text input reads the pair.
+        isAltGraphPressed = held(VK_RMENU) && held(VK_LCONTROL),
+        isCapsLockOn = GetKeyState(VK_CAPITAL).toInt() and 1 != 0,
+        isNumLockOn = GetKeyState(VK_NUMLOCK).toInt() and 1 != 0,
+    )
+
+    private fun held(key: Int) = GetKeyState(key).toInt() and 0x8000 != 0
+
+    private companion object {
+        const val HELD_BUTTONS = MK_LBUTTON or MK_RBUTTON or MK_MBUTTON or MK_XBUTTON1 or MK_XBUTTON2
+        /** GL_BGRA (OpenGL 1.2), a bitmap's order of the colours. */
+        const val GL_BGRA = 0x80E1
+        const val WHEEL_PAGESCROLL = UInt.MAX_VALUE
+
+        fun low(value: Long) = (value and 0xffff).toInt()
+        fun high(value: Long) = ((value shr 16) and 0xffff).toInt()
+        fun signedLow(value: Long) = (value and 0xffff).toShort().toInt()
+        fun signedHigh(value: Long) = ((value shr 16) and 0xffff).toShort().toInt()
+    }
+}
