@@ -1,0 +1,131 @@
+name: Build & Publish
+
+on:
+  push:
+    branches: [ main, dev ]
+    tags:
+      - 'release-*'
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'snapshot: publish <ver>-SNAPSHOT; release: publish immutable <ver>-<rev>'
+        required: false
+        type: choice
+        default: snapshot
+        options:
+          - snapshot
+          - release
+      compose_revision:
+        description: 'Compose revision suffix (used in release mode, default 10)'
+        required: false
+        type: string
+        default: '10'
+      skiko_revision:
+        description: 'Skiko revision suffix (used in release mode, default 1)'
+        required: false
+        type: string
+        default: '1'
+
+concurrency:
+  group: compose-kmp-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  skia-windows:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Skia + Skiko Windows x64 bridges DLL
+        shell: cmd
+        run: skia-windows\build.cmd build\skia-windows
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: skia-windows
+          retention-days: 1
+          path: |
+            build/skia-windows/skiko-windows-x64.dll
+            build/skia-windows/skiko-windows-x64.lib
+            build/skia-windows/skiko-windows-x64.def
+            build/skia-windows/icudtl.dat
+
+  build-and-publish:
+    needs: skia-windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: skia-windows
+          path: build/skia-windows
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Cache Kotlin/Native toolchains
+        uses: actions/cache@v4
+        with:
+          path: ~/.konan
+          key: konan-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('gradle/libs.versions.toml') }}
+
+      - name: Compile (PR verification)
+        if: github.event_name == 'pull_request'
+        run: |
+          chmod +x gradlew
+          ./gradlew publishLinuxX64PublicationToMavenLocal publishMingwX64PublicationToMavenLocal "-Pditto.skia.windows=$PWD/build/skia-windows"
+
+      - name: Publish to repo.isycat.com
+        if: github.event_name != 'pull_request'
+        env:
+          ISYCAT_REPO_MASTER_TOKEN: ${{ secrets.ISYCAT_REPO_MASTER_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_COMPOSE_REV: ${{ inputs.compose_revision }}
+          INPUT_SKIKO_REV: ${{ inputs.skiko_revision }}
+        run: |
+          set -euo pipefail
+          if [ -z "$ISYCAT_REPO_MASTER_TOKEN" ]; then
+            echo "::error::ISYCAT_REPO_MASTER_TOKEN secret is not set for this repository"
+            exit 1
+          fi
+
+          COMPOSE_VER=$(sed -n 's/^compose *= *"\(.*\)"/\1/p' gradle/libs.versions.toml)
+          SKIKO_VER=$(sed -n 's/^skiko *= *"\(.*\)"/\1/p' gradle/libs.versions.toml)
+
+          if [ "$REF_TYPE" = "tag" ] || { [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_MODE" = "release" ]; }; then
+            CREV="${INPUT_COMPOSE_REV:-10}"
+            SREV="${INPUT_SKIKO_REV:-1}"
+            if [ "$REF_TYPE" = "tag" ]; then
+              # Tag format: release-1.13.0-11 -> use tag version directly
+              PUB_VER="${REF_NAME#release-}"
+              SKIKO_PUB_VER="${SKIKO_VER}-${SREV}"
+            else
+              PUB_VER="${COMPOSE_VER}-${CREV}"
+              SKIKO_PUB_VER="${SKIKO_VER}-${SREV}"
+            fi
+          else
+            PUB_VER="${COMPOSE_VER}-SNAPSHOT"
+            SKIKO_PUB_VER="${SKIKO_VER}-SNAPSHOT"
+          fi
+
+          echo "Publishing com.isycat.compose:* at ${PUB_VER} and skiko-mingwx64 at ${SKIKO_PUB_VER}"
+          chmod +x gradlew
+          ./gradlew \
+            publishLinuxX64PublicationToIsycatRepository \
+            publishMingwX64PublicationToIsycatRepository \
+            "-PpublishVersion=${PUB_VER}" \
+            "-PskikoPublishVersion=${SKIKO_PUB_VER}" \
+            "-Pditto.skia.windows=$PWD/build/skia-windows"
