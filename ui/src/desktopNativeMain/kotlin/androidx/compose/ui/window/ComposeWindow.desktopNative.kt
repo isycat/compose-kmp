@@ -153,6 +153,34 @@ val windowsWantFrames: Boolean get() = nativeWindows.any { it.needsRender }
  */
 fun atNextRefresh(onRefresh: () -> Unit): Boolean = WindowSystem.atNextRefresh(onRefresh)
 
+/**
+ * The OpenGL drawing of the window drawing its frame now, for content that shows what another graphics API made (a
+ * picture imported through EXT_memory_object and EXT_semaphore), as the JVM's windows give theirs. On the main thread.
+ */
+object WindowGraphics {
+    /**
+     * The Skia context of the window drawing its frame now, its OpenGL context current: from before its content draws
+     * until its [afterFrame] actions have run. Null outside a frame, and in a frame drawn without OpenGL (a first frame
+     * shown before the window's OpenGL is ready).
+     */
+    val context: DirectContext? get() = drawingWindow?.context
+
+    /**
+     * Runs [action] once, after the frame of the window drawing now is flushed and swapped, its OpenGL context still
+     * current: where what the frame read is handed back (a semaphore signalled, then flushed). Called outside a frame, it
+     * runs after the next frame any window draws.
+     */
+    fun afterFrame(action: () -> Unit) {
+        drawingWindow?.afterFrame?.add(action) ?: afterNextFrame.add(action)
+    }
+}
+
+/** The window drawing its frame now, from before its content draws until its [WindowGraphics.afterFrame] actions have run. */
+private var drawingWindow: ComposeNativeWindow? = null
+
+/** What runs after the next frame any window draws ([WindowGraphics.afterFrame] outside a frame). */
+private val afterNextFrame = ArrayList<() -> Unit>()
+
 /** The windows open, in the order they opened. */
 internal val nativeWindows = ArrayList<ComposeNativeWindow>()
 
@@ -260,7 +288,11 @@ internal class ComposeNativeWindow(
         invalidateDraw = sceneRenderingScope::onSceneInvalidation,
     )
     internal val system: SystemWindow = WindowSystem.open(this, title, width, height)
-    private var context: DirectContext? = null
+    internal var context: DirectContext? = null
+        private set
+
+    /** What runs after this window's frame drawing now is swapped ([WindowGraphics.afterFrame]). */
+    internal val afterFrame = ArrayList<() -> Unit>()
     private var surface: Surface? = null
     private var target: BackendRenderTarget? = null
     private val start = TimeSource.Monotonic.markNow()
@@ -302,6 +334,24 @@ internal class ComposeNativeWindow(
     fun renderIfNeeded(): Boolean {
         if (!needsRender || disposed || width <= 0 || height <= 0) return false
         needsRender = false
+        check(drawingWindow == null) { "a window draws its frame while another draws" }
+        drawingWindow = this
+        try {
+            drawFrame()
+            // After the swap, the window's OpenGL context still current: what its frame read is handed back. What these
+            // ask to run after the frame runs after the window's next.
+            val after = afterFrame.toList() + afterNextFrame
+            afterFrame.clear()
+            afterNextFrame.clear()
+            for (action in after) action()
+        } finally {
+            drawingWindow = null
+        }
+        return true
+    }
+
+    /** The frame drawn and shown: on the window's OpenGL framebuffer, or as pixels before its OpenGL is ready. */
+    private fun drawFrame() {
         if (context == null && !system.openGlReady) {
             val bitmap = Bitmap()
             try {
@@ -311,7 +361,7 @@ internal class ComposeNativeWindow(
             } finally {
                 bitmap.close()
             }
-            return true
+            return
         }
         system.makeCurrent()
         val context = context ?: DirectContext.makeGL().also {
@@ -327,7 +377,6 @@ internal class ComposeNativeWindow(
         draw(surface.canvas)
         context.flush()
         system.swap()
-        return true
     }
 
     /** The scene's frame drawn on [canvas]. */
