@@ -2,7 +2,7 @@ name: Build & Publish
 
 on:
   push:
-    branches: [ main, dev ]
+    branches: [ main ]
     tags:
       - 'release-*'
   pull_request:
