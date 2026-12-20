@@ -18,6 +18,7 @@ import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.pointer.DesktopNativeWheel
 import androidx.compose.ui.input.pointer.PointerButton
+import androidx.compose.ui.input.pointer.PointerButtons
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.PointerKeyboardModifiers
@@ -413,16 +414,17 @@ internal class ComposeNativeWindow(
         windowInfo.isWindowFocused = focused
     }
 
-    fun pointer(type: PointerEventType, x: Float, y: Float, modifiers: PointerKeyboardModifiers, button: PointerButton? = null) {
-        scene.sendPointerEvent(eventType = type, position = Offset(x, y), keyboardModifiers = modifiers, button = button)
+    fun pointer(type: PointerEventType, x: Float, y: Float, modifiers: PointerKeyboardModifiers, button: PointerButton? = null, buttons: PointerButtons? = null) {
+        scene.sendPointerEvent(eventType = type, position = Offset(x, y), buttons = buttons, keyboardModifiers = modifiers, button = button)
     }
 
     /** A wheel turned by [delta] steps (positive: down, right), each [lines] lines, unless [byPage]. */
-    fun wheel(x: Float, y: Float, delta: Offset, modifiers: PointerKeyboardModifiers, lines: Int, byPage: Boolean = false, precise: Boolean = false) {
+    fun wheel(x: Float, y: Float, delta: Offset, modifiers: PointerKeyboardModifiers, lines: Int, byPage: Boolean = false, precise: Boolean = false, buttons: PointerButtons? = null) {
         scene.sendPointerEvent(
             eventType = PointerEventType.Scroll,
             position = Offset(x, y),
             scrollDelta = delta,
+            buttons = buttons,
             keyboardModifiers = modifiers,
             nativeEvent = DesktopNativeWheel(scrollAmount = lines, byPage = byPage, precise = precise),
         )
@@ -437,9 +439,13 @@ internal class ComposeNativeWindow(
                     type = if (pressed) KeyEventType.KeyDown else KeyEventType.KeyUp,
                     codePoint = codePoint,
                     modifiers = modifiers,
-                    nativeEvent = null,
+                    // Non-null so ComposeSceneInputHandler.withTrackedModifiers never replaces OS modifiers with
+                    // DefaultPointerStateTracker (which sticks if a modifier is released while unfocused).
+                    nativeEvent = NATIVE_KEY_EVENT,
                 )
             )
         )
     }
 }
+
+private object NATIVE_KEY_EVENT

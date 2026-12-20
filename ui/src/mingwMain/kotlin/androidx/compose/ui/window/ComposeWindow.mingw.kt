@@ -6,6 +6,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.keyOfVirtualKey
 import androidx.compose.ui.input.pointer.PointerButton
+import androidx.compose.ui.input.pointer.PointerButtons
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.graphics.painter.Painter
@@ -506,6 +507,8 @@ internal class Win32SystemWindow(
             WM_MOUSEMOVE -> {
                 val x = signedLow(lParam).toFloat()
                 val y = signedHigh(lParam).toFloat()
+                val mods = pointerModifiers(wParam)
+                val btns = pointerButtons(wParam)
                 if (!tracking) {
                     memScoped {
                         val track = alloc<TRACKMOUSEEVENT>()
@@ -515,15 +518,15 @@ internal class Win32SystemWindow(
                         TrackMouseEvent(track.ptr)
                     }
                     tracking = true
-                    owner.pointer(PointerEventType.Enter, x, y, modifiers())
+                    owner.pointer(PointerEventType.Enter, x, y, mods, buttons = btns)
                 }
                 lastX = x
                 lastY = y
-                owner.pointer(PointerEventType.Move, x, y, modifiers())
+                owner.pointer(PointerEventType.Move, x, y, mods, buttons = btns)
             }
             WM_MOUSELEAVE -> {
                 tracking = false
-                owner.pointer(PointerEventType.Exit, lastX, lastY, modifiers())
+                owner.pointer(PointerEventType.Exit, lastX, lastY, liveModifiers())
             }
             WM_LBUTTONDOWN, WM_LBUTTONUP -> button(message == WM_LBUTTONDOWN, PointerButton.Primary, wParam, lParam)
             WM_RBUTTONDOWN, WM_RBUTTONUP -> button(message == WM_RBUTTONDOWN, PointerButton.Secondary, wParam, lParam)
@@ -559,7 +562,7 @@ internal class Win32SystemWindow(
         if (pressed) SetCapture(hwnd) else if (wParam.toInt() and HELD_BUTTONS == 0) ReleaseCapture()
         owner.pointer(
             if (pressed) PointerEventType.Press else PointerEventType.Release,
-            signedLow(lParam).toFloat(), signedHigh(lParam).toFloat(), modifiers(), button,
+            signedLow(lParam).toFloat(), signedHigh(lParam).toFloat(), pointerModifiers(wParam), button, pointerButtons(wParam),
         )
     }
 
@@ -573,10 +576,46 @@ internal class Win32SystemWindow(
         val lines = Win32.wheelLines()
         val byPage = lines == WHEEL_PAGESCROLL
         owner.wheel(
-            point.x.toFloat(), point.y.toFloat(), if (horizontal) Offset(steps, 0f) else Offset(0f, -steps), modifiers(),
-            lines = if (byPage) 1 else lines.toInt(), byPage = byPage, precise = true,
+            point.x.toFloat(), point.y.toFloat(), if (horizontal) Offset(steps, 0f) else Offset(0f, -steps), pointerModifiers(wParam),
+            lines = if (byPage) 1 else lines.toInt(), byPage = byPage, precise = true, buttons = pointerButtons(wParam),
         )
     }
+
+    private fun pointerButtons(wParam: WPARAM): PointerButtons {
+        val state = low(wParam.toLong())
+        return PointerButtons(
+            isPrimaryPressed = state and MK_LBUTTON != 0,
+            isSecondaryPressed = state and MK_RBUTTON != 0,
+            isTertiaryPressed = state and MK_MBUTTON != 0,
+            isBackPressed = state and MK_XBUTTON1 != 0,
+            isForwardPressed = state and MK_XBUTTON2 != 0,
+        )
+    }
+
+    // Mouse messages read MK_CONTROL/MK_SHIFT from wParam and live hardware state for Alt/Meta/AltGr, avoiding
+    // stale per-thread GetKeyState after a modifier key is released while another window has focus.
+    private fun pointerModifiers(wParam: WPARAM): PointerKeyboardModifiers {
+        val state = low(wParam.toLong())
+        return PointerKeyboardModifiers(
+            isCtrlPressed = state and MK_CONTROL != 0,
+            isMetaPressed = asyncHeld(VK_LWIN) || asyncHeld(VK_RWIN),
+            isAltPressed = asyncHeld(VK_MENU),
+            isShiftPressed = state and MK_SHIFT != 0,
+            isAltGraphPressed = asyncHeld(VK_RMENU) && asyncHeld(VK_LCONTROL),
+            isCapsLockOn = GetKeyState(VK_CAPITAL).toInt() and 1 != 0,
+            isNumLockOn = GetKeyState(VK_NUMLOCK).toInt() and 1 != 0,
+        )
+    }
+
+    private fun liveModifiers() = PointerKeyboardModifiers(
+        isCtrlPressed = asyncHeld(VK_CONTROL),
+        isMetaPressed = asyncHeld(VK_LWIN) || asyncHeld(VK_RWIN),
+        isAltPressed = asyncHeld(VK_MENU),
+        isShiftPressed = asyncHeld(VK_SHIFT),
+        isAltGraphPressed = asyncHeld(VK_RMENU) && asyncHeld(VK_LCONTROL),
+        isCapsLockOn = GetKeyState(VK_CAPITAL).toInt() and 1 != 0,
+        isNumLockOn = GetKeyState(VK_NUMLOCK).toInt() and 1 != 0,
+    )
 
     private fun modifiers() = PointerKeyboardModifiers(
         isCtrlPressed = held(VK_CONTROL),
@@ -590,6 +629,7 @@ internal class Win32SystemWindow(
     )
 
     private fun held(key: Int) = GetKeyState(key).toInt() and 0x8000 != 0
+    private fun asyncHeld(key: Int) = GetAsyncKeyState(key).toInt() and 0x8000 != 0
 
     private companion object {
         const val HELD_BUTTONS = MK_LBUTTON or MK_RBUTTON or MK_MBUTTON or MK_XBUTTON1 or MK_XBUTTON2

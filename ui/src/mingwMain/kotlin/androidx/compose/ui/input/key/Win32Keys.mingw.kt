@@ -41,6 +41,8 @@ private val VIRTUAL_KEYS: Map<Int, Key> = mapOf(
     0x1b to Key.Escape,
     0x20 to Key.Spacebar,
     0x2c to Key.PrintScreen,
+    0x5b to Key.MetaLeft,
+    0x5c to Key.MetaRight,
     0x5d to Key.Menu, // Applications (context menu)
     0x6a to Key.NumPadMultiply,
     0x6b to Key.NumPadAdd,
