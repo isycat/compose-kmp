@@ -236,6 +236,9 @@ internal interface SystemWindow {
     /** Where the context is new: its swaps return at once, the screen's refreshes pacing the frames ([atNextRefresh]). */
     fun swapsAtOnce()
 
+    /** Updates the OpenGL viewport after a window resize before recreating the Skia render target. */
+    fun resizeViewport(width: Int, height: Int) = Unit
+
     /** Shows the frame drawn. */
     fun swap()
 
@@ -331,6 +334,18 @@ internal class ComposeNativeWindow(
         system.destroy()
     }
 
+    /** Draws the window synchronously when safe (not already inside a draw pass), used during Win32 modal resize loops. */
+    fun renderNow() {
+        if (drawingWindow == null) renderIfNeeded()
+    }
+
+    /** The window moved to a display with scale [scale] device pixels per dp. */
+    fun rescaled(scale: Float) {
+        if (scale <= 0f || scene.density.density == scale) return
+        scene.density = Density(scale)
+        needsRender = true
+    }
+
     /** Draws the window where it wants a frame; whether it drew. */
     fun renderIfNeeded(): Boolean {
         if (!needsRender || disposed || width <= 0 || height <= 0) return false
@@ -370,6 +385,8 @@ internal class ComposeNativeWindow(
             system.swapsAtOnce()
         }
         val surface = surface ?: run {
+            system.resizeViewport(width, height)
+            context.resetAll()
             val target = BackendRenderTarget.makeGL(width, height, 0, 8, 0, FramebufferFormat.GR_GL_RGBA8)
             this.target = target
             Surface.makeFromBackendRenderTarget(context, target, SurfaceOrigin.BOTTOM_LEFT, SurfaceColorFormat.RGBA_8888, ColorSpace.sRGB)

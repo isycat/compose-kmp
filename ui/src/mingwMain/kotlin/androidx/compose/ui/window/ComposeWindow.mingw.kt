@@ -23,6 +23,7 @@ import kotlinx.cinterop.*
 import kotlinx.coroutines.Runnable
 import platform.opengl32.GL_UNSIGNED_BYTE
 import platform.opengl32.glReadPixels
+import platform.opengl32.glViewport
 import platform.windows.*
 
 // The windows of the Windows desktop (Win32), drawn through OpenGL (WGL): Compose's native window
@@ -151,6 +152,13 @@ internal object Win32 {
         val dpi = GetDeviceCaps(screen, LOGPIXELSX)
         ReleaseDC(null, screen)
         return dpi.toUInt()
+    }
+
+    /** The monitor DPI for [hwnd] (GetDpiForWindow), falling back to [systemDpi]. */
+    fun windowDpi(hwnd: HWND): UInt {
+        val fn = user32("GetDpiForWindow")?.reinterpret<CFunction<(HWND?) -> UInt>>()
+        val dpi = fn?.invoke(hwnd) ?: 0u
+        return if (dpi > 0u) dpi else systemDpi()
     }
 
     /** Whether the person chose light for programs (Settings, Colours); light too where Windows says nothing. */
@@ -335,6 +343,8 @@ internal class Win32SystemWindow(
     private var drawn = false
     private var cloaked = false
     private var drewByCpu = false
+    private var inSizeMove = false
+    private var lastMonitor: HMONITOR? = null
     private var lastX = 0f
     private var lastY = 0f
     override val id: ULong = hwnd.rawValue.toLong().toULong()
@@ -343,6 +353,7 @@ internal class Win32SystemWindow(
         // Its frame dark or light as the person's programs are, until the program colours it.
         Win32.attribute(hwnd, Win32.DWMWA_USE_IMMERSIVE_DARK_MODE, !Win32.light())
         Win32.windows[hwnd.rawValue.toLong()] = this
+        lastMonitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST.toUInt())
     }
 
     /**
@@ -362,6 +373,8 @@ internal class Win32SystemWindow(
         if (!cloaked) return
         cloaked = false
         Win32.attribute(hwnd, Win32.DWMWA_CLOAK, false)
+        lastMonitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST.toUInt())
+        owner.rescaled(Win32.windowDpi(hwnd).toFloat() / 96f)
     }
 
     /**
@@ -452,6 +465,10 @@ internal class Win32SystemWindow(
         wglMakeCurrent(dc, context())
     }
 
+    override fun resizeViewport(width: Int, height: Int) {
+        glViewport(0, 0, width, height)
+    }
+
     private fun context(): HGLRC = gl ?: openGl.context().also { gl = it }
 
     /**
@@ -491,13 +508,53 @@ internal class Win32SystemWindow(
                 BeginPaint(hwnd, paint.ptr)
                 EndPaint(hwnd, paint.ptr)
                 owner.exposed()
+                if (drawn && inSizeMove) owner.renderNow()
             }
             // Once it has drawn a frame, its frames cover it, and erasing would only flicker.
             WM_ERASEBKGND -> {
                 if (!drawn) wParam.toLong().toCPointer<HDC__>()?.let(::fill)
                 return 1
             }
-            WM_SIZE -> if (wParam.toInt() != SIZE_MINIMIZED) owner.resized(low(lParam), high(lParam))
+            WM_ENTERSIZEMOVE -> {
+                inSizeMove = true
+                return null
+            }
+            WM_EXITSIZEMOVE -> {
+                inSizeMove = false
+                val monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST.toUInt())
+                if (monitor != lastMonitor) {
+                    lastMonitor = monitor
+                    owner.rescaled(Win32.windowDpi(hwnd).toFloat() / 96f)
+                    SetWindowPos(
+                        hwnd, null, 0, 0, 0, 0,
+                        (SWP_NOMOVE or SWP_NOSIZE or SWP_NOZORDER or SWP_NOACTIVATE or SWP_FRAMECHANGED).toUInt(),
+                    )
+                }
+                return null
+            }
+            WM_DPICHANGED -> {
+                val newDpi = low(wParam.toLong())
+                if (newDpi > 0) owner.rescaled(newDpi.toFloat() / 96f)
+                lastMonitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST.toUInt())
+                val suggested = lParam.toCPointer<RECT>()?.pointed
+                if (suggested != null) {
+                    SetWindowPos(
+                        hwnd, null,
+                        suggested.left, suggested.top,
+                        suggested.right - suggested.left, suggested.bottom - suggested.top,
+                        (SWP_NOZORDER or SWP_NOACTIVATE or SWP_FRAMECHANGED).toUInt(),
+                    )
+                }
+            }
+            WM_SIZE -> if (wParam.toInt() != SIZE_MINIMIZED) {
+                val w = low(lParam)
+                val h = high(lParam)
+                owner.resized(w, h)
+                if (drawn && w > 0 && h > 0) {
+                    owner.renderNow()
+                    ValidateRect(hwnd, null)
+                }
+            }
             WM_CLOSE -> owner.closeRequested()
             WM_SETFOCUS -> owner.focused(true)
             WM_KILLFOCUS -> owner.focused(false)
@@ -635,6 +692,7 @@ internal class Win32SystemWindow(
         const val HELD_BUTTONS = MK_LBUTTON or MK_RBUTTON or MK_MBUTTON or MK_XBUTTON1 or MK_XBUTTON2
         /** GL_BGRA (OpenGL 1.2), a bitmap's order of the colours. */
         const val GL_BGRA = 0x80E1
+        const val WM_DPICHANGED = 0x02E0
         const val WHEEL_PAGESCROLL = UInt.MAX_VALUE
 
         fun low(value: Long) = (value and 0xffff).toInt()
