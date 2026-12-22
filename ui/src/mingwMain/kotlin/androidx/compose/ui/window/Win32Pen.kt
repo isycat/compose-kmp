@@ -4,6 +4,7 @@ package androidx.compose.ui.window
 
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.DesktopNativePen
+import androidx.compose.ui.input.pointer.PointerButton
 import kotlinx.cinterop.*
 import platform.windows.*
 
@@ -21,6 +22,13 @@ internal object Win32Pen {
     const val WM_POINTERENTER = 0x0249
     const val WM_POINTERLEAVE = 0x024A
     const val WM_POINTERCAPTURECHANGED = 0x024C
+    const val WM_TABLET_QUERYSYSTEMGESTURESTATUS = 0x02CC
+
+    /**
+     * TABLET_DISABLE_PRESSANDHOLD, _PENTAPFEEDBACK, _PENBARRELFEEDBACK and _FLICKS: the system, which makes the mouse
+     * follow the pen, does not wait to see whether a touch is held for a right click, nor draw a ring meanwhile.
+     */
+    const val NO_GESTURES = 0x1L or 0x8L or 0x10L or 0x10000L
 
     /** What GetMessageExtraInfo says of a mouse message Windows made of a pen's, less the bit that says it was a finger's. */
     private const val PEN_SIGNATURE = 0xFF515700u
@@ -135,7 +143,7 @@ internal object Win32Pen {
             ),
             inRange = flags and IN_RANGE != 0 && flags and CANCELED == 0,
             barrel = pen and BARREL != 0 || flags and SECOND_BUTTON != 0,
-            secondaryClick = flags and SECOND_BUTTON != 0 || int(88) == SECOND_BUTTON_DOWN,
+            click = if (!contact && (flags and SECOND_BUTTON != 0 || int(88) == SECOND_BUTTON_DOWN)) PointerButton.Secondary else null,
         )
     }
 

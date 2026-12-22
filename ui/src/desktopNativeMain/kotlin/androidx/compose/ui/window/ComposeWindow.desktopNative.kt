@@ -463,6 +463,7 @@ internal class ComposeNativeWindow(
             buttons = PointerButtons(
                 isPrimaryPressed = event.held == PointerButton.Primary,
                 isSecondaryPressed = event.held == PointerButton.Secondary,
+                isTertiaryPressed = event.held == PointerButton.Tertiary,
             ),
             keyboardModifiers = modifiers,
             timeMillis = now,

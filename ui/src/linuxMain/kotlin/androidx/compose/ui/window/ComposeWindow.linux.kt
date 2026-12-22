@@ -36,11 +36,17 @@ internal actual object WindowSystem {
             val event = alloc<XEvent>()
             while (XPending(display) > 0) {
                 XNextEvent(display, event.ptr)
+                if (event.type == GenericEvent) {
+                    X11.pens?.handle(event) { window, message -> X11.windows[window]?.penned(message) }
+                    continue
+                }
                 if (XFilterEvent(event.ptr, 0UL) != 0) continue
                 val target = event.xany.window
                 val window = X11.windows[target]
                 if (window != null) window.handle(event) else if (target == X11.clipboard.owner) X11.clipboard.handle(event)
             }
+            // What the pens did since the last turn, however often the tablet is read.
+            for (window in X11.windows.values.toList()) window.drawPen()
         }
         X11.present?.check()
     }
@@ -72,6 +78,9 @@ internal object X11 {
 
     /** The screen's refreshes, where the server has Present. */
     val present: X11Present? by lazy { X11Present.of(display) }
+
+    /** The pen tablets, where the server has XInput 2. */
+    val pens: X11Pens? by lazy { X11Pens.of(display) }
 
     /** A pipe the main thread waits on beside the display's connection: work queued from another thread wakes it. */
     private val wakePipe = IntArray(2).also { fds ->
@@ -175,6 +184,7 @@ internal class X11SystemWindow(
             XCreateIC(method, XNInputStyle, (XIMPreeditNothing or XIMStatusNothing).toLong(), XNClientWindow, id, XNFocusWindow, id, null)
         }
         X11.windows[id] = this
+        X11.pens?.add(id)
     }
 
     /** X has no way to hold a mapped window back: its first frame is drawn as soon as it is mapped. */
@@ -245,6 +255,7 @@ internal class X11SystemWindow(
 
     override fun destroy() {
         X11.windows.remove(id)
+        X11.pens?.remove(id)
         glXMakeCurrent(display, 0UL, null)
         glXDestroyContext(display, gl)
         input?.let { XDestroyIC(it) }
@@ -253,6 +264,12 @@ internal class X11SystemWindow(
     }
 
     fun handle(event: XEvent) {
+        when (event.type) {
+            MotionNotify -> if (isPens(event.xmotion.time, event.xmotion.state)) return
+            EnterNotify, LeaveNotify -> if (isPens(event.xcrossing.time, event.xcrossing.state)) return
+            // The wheel's steps (4 to 7) are never a pen's.
+            ButtonPress, ButtonRelease -> if (event.xbutton.button !in 4u..7u && isPens(event.xbutton.time, event.xbutton.state)) return
+        }
         when (event.type) {
             Expose -> owner.exposed()
             ConfigureNotify -> owner.resized(event.xconfigure.width, event.xconfigure.height)
@@ -268,8 +285,52 @@ internal class X11SystemWindow(
         }
     }
 
-    private fun pointer(type: PointerEventType, x: Int, y: Int, state: UInt, button: PointerButton? = null) =
+    private fun pointer(type: PointerEventType, x: Int, y: Int, state: UInt, button: PointerButton? = null) {
+        // The mouse is the pointer now, not a pen left in the air.
+        if (pen.present && !pen.busy) for (event in pen.left()) owner.pen(event, modifiers(state))
+        mouseOver = type != PointerEventType.Exit
         owner.pointer(type, x.toFloat(), y.toFloat(), modifiers(state), button)
+    }
+
+    private val pen = PenInput()
+
+    /** The pen's readings since it last drew ([drawPen]): the ones that come together make one move. */
+    private val penReadings = ArrayList<PenReading>()
+
+    /** Whether a mouse is over the window; and the keys and buttons held, as the last copy of the pen's events told them. */
+    private var mouseOver = false
+    private var penState = 0u
+
+    /** What a pen did over the window. */
+    fun penned(message: PenMessage) {
+        if (message.readings.isNotEmpty()) {
+            penReadings += message.readings
+            return
+        }
+        drawPen()
+        for (event in pen.left()) owner.pen(event, modifiers(penState))
+    }
+
+    /** Hands the pen's readings that came to the interface. */
+    fun drawPen() {
+        if (penReadings.isEmpty()) return
+        val events = pen.read(penReadings)
+        penReadings.clear()
+        if (events.isNotEmpty() && mouseOver) {
+            // The pen is the pointer now, not the mouse.
+            mouseOver = false
+            val at = events.first().position
+            owner.pointer(PointerEventType.Exit, at.x, at.y, modifiers(penState))
+        }
+        for (event in events) owner.pen(event, modifiers(penState))
+    }
+
+    /** Whether a pointer event at [time] with [state] is the server's copy of a pen's. */
+    private fun isPens(time: ULong, state: UInt): Boolean {
+        if (X11.pens?.isCopy(time) != true) return false
+        penState = state
+        return true
+    }
 
     private fun button(event: XButtonEvent, pressed: Boolean) {
         // Buttons 4 to 7 are the wheel's steps: up, down, left, right; each is pressed and released at once.

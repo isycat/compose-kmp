@@ -11,7 +11,7 @@ import kotlin.test.assertFalse
 class PenInputTest {
     private var time = 0L
 
-    private fun air(x: Float, barrel: Boolean = false, click: Boolean = false, eraser: Boolean = false, inRange: Boolean = true) =
+    private fun air(x: Float, barrel: Boolean = false, click: PointerButton? = null, eraser: Boolean = false, inRange: Boolean = true) =
         PenReading(sample(x, 0f, false, eraser), inRange, barrel, click)
 
     private fun touch(x: Float, pressure: Float, barrel: Boolean = false, eraser: Boolean = false) =
@@ -26,7 +26,8 @@ class PenInputTest {
         val holds = when (it.held) {
             null -> "-"
             PointerButton.Primary -> "primary"
-            else -> "secondary"
+            PointerButton.Secondary -> "secondary"
+            else -> "tertiary"
         }
         "${it.type} $whose ${it.position.x.toInt()} ${it.pressure} $holds"
     }
@@ -88,8 +89,17 @@ class PenInputTest {
     fun aDriversRightClickInTheAirIsASecondaryClick() {
         val pen = PenInput()
         pen.read(listOf(air(0f)))
-        assertEquals(listOf("Press mouse 1 0.0 secondary"), pen.read(listOf(air(1f, click = true))).said())
+        assertEquals(listOf("Press mouse 1 0.0 secondary"), pen.read(listOf(air(1f, click = PointerButton.Secondary))).said())
         assertEquals(listOf("Release mouse 1 0.0 -"), pen.read(listOf(air(1f))).said())
+    }
+
+    @Test
+    fun aDriversMiddleClickDragsWithTheTouchToo() {
+        val pen = PenInput()
+        pen.read(listOf(air(0f)))
+        assertEquals(listOf("Press mouse 1 0.0 tertiary"), pen.read(listOf(air(1f, click = PointerButton.Tertiary))).said())
+        assertEquals(listOf("Move mouse 2 0.0 tertiary"), pen.read(listOf(air(2f, click = PointerButton.Tertiary))).said())
+        assertEquals(listOf("Release mouse 3 0.0 -"), pen.read(listOf(air(3f))).said())
     }
 
     @Test

@@ -11,8 +11,8 @@ internal class PenReading(
     val inRange: Boolean,
     /** The button on its barrel is held, which makes a touch a secondary press. */
     val barrel: Boolean = false,
-    /** The tablet's driver says a secondary click without a touch (Wacom's Right Click). */
-    val secondaryClick: Boolean = false,
+    /** What the tablet's driver presses without a touch, its right or middle click; null for nothing. */
+    val click: PointerButton? = null,
 )
 
 /**
@@ -46,6 +46,9 @@ internal class PenInput {
     /** Whether the pen is over the window or touching it. */
     val present: Boolean get() = hovering || touching || held != null
 
+    /** Whether the pen touches, or holds a button: what it is in the middle of is not ended by a mouse. */
+    val busy: Boolean get() = touching || held != null
+
     /** The events of [readings], oldest first. */
     fun read(readings: List<PenReading>): List<PenEvent> = buildList {
         val moves = ArrayList<DesktopNativePen.Sample>()
@@ -63,9 +66,9 @@ internal class PenInput {
             }
             // What a touch presses is settled as it lands: the barrel's button in mid stroke does not end the stroke.
             val pressed = when {
-                sample.contact -> if (touching) held else if (reading.barrel) PointerButton.Secondary else PointerButton.Primary
-                reading.secondaryClick -> PointerButton.Secondary
-                else -> null
+                !sample.contact -> reading.click
+                touching -> held
+                else -> reading.click ?: if (reading.barrel) PointerButton.Secondary else PointerButton.Primary
             }
             if (sample.contact != touching || pressed != held) {
                 move()

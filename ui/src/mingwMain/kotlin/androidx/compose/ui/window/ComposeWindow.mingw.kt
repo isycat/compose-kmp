@@ -514,11 +514,16 @@ internal class Win32SystemWindow(
                     owner.pointer(PointerEventType.Exit, lastX, lastY, liveModifiers())
                 }
                 pen(penInput.read(Win32Pen.readings(pointer, hwnd)))
+                // The system makes the mouse follow the pen, so what it does with the mouse itself (moving the window by
+                // its own move) works with the pen; its messages for the window are dropped below.
+                return null
             }
             Win32Pen.WM_POINTERLEAVE, Win32Pen.WM_POINTERCAPTURECHANGED -> {
                 if (penPointer != Win32Pen.pointer(wParam)) return null
                 pen(if (message == Win32Pen.WM_POINTERLEAVE) penInput.left() else penInput.lost())
+                return null
             }
+            Win32Pen.WM_TABLET_QUERYSYSTEMGESTURESTATUS -> return Win32Pen.NO_GESTURES
             // Windows' mouse copies of what the pen's own messages said already.
             in WM_MOUSEFIRST..WM_MOUSEHWHEEL if penPointer != null && Win32Pen.isCopy() -> return 0
             WM_PAINT -> memScoped {
