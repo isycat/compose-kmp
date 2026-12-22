@@ -83,7 +83,7 @@ jobs:
         if: github.event_name == 'pull_request'
         run: |
           chmod +x gradlew
-          ./gradlew publishLinuxX64PublicationToMavenLocal publishMingwX64PublicationToMavenLocal "-Pditto.skia.windows=$PWD/build/skia-windows"
+          ./gradlew :ui:linuxX64Test publishLinuxX64PublicationToMavenLocal publishMingwX64PublicationToMavenLocal "-Pditto.skia.windows=$PWD/build/skia-windows"
 
       - name: Publish to repo.isycat.com
         if: github.event_name != 'pull_request'

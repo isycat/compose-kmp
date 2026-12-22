@@ -4,6 +4,7 @@ package androidx.compose.ui.window
 
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.InternalComposeUiApi
+import androidx.compose.ui.currentTimeMillis
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Canvas
@@ -16,12 +17,16 @@ import androidx.compose.ui.input.key.InternalKeyEvent
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.pointer.DesktopNativePen
 import androidx.compose.ui.input.pointer.DesktopNativeWheel
+import androidx.compose.ui.input.pointer.HistoricalChange
 import androidx.compose.ui.input.pointer.PointerButton
 import androidx.compose.ui.input.pointer.PointerButtons
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.PointerKeyboardModifiers
+import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.platform.DefaultArchitectureComponentsOwner
 import androidx.compose.ui.platform.FrameRecomposer
 import androidx.compose.ui.platform.PlatformContext
@@ -29,6 +34,7 @@ import androidx.compose.ui.platform.PlatformPrefetchScheduler
 import androidx.compose.ui.platform.WindowInfoImpl
 import androidx.compose.ui.platform.registerSkikoComposeImplementation
 import androidx.compose.ui.scene.CanvasLayersComposeScene
+import androidx.compose.ui.scene.ComposeScenePointer
 import androidx.compose.ui.scene.SingleComposeSceneRenderingScope
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.DpSize
@@ -433,6 +439,36 @@ internal class ComposeNativeWindow(
 
     fun pointer(type: PointerEventType, x: Float, y: Float, modifiers: PointerKeyboardModifiers, button: PointerButton? = null, buttons: PointerButtons? = null) {
         scene.sendPointerEvent(eventType = type, position = Offset(x, y), buttons = buttons, keyboardModifiers = modifiers, button = button)
+    }
+
+    /**
+     * A pen's [event]: a touch as a stylus's or an eraser's with its pressure, one in the air as a mouse's. The readings
+     * it took on the way go with it, their places as the change's history and all of each as its nativeEvent.
+     */
+    fun pen(event: PenEvent, modifiers: PointerKeyboardModifiers) {
+        val now = currentTimeMillis()
+        val ended = event.samples.last().timeMillis
+        scene.sendPointerEvent(
+            eventType = event.type,
+            pointers = listOf(
+                ComposeScenePointer(
+                    id = PointerId(0),
+                    position = event.position,
+                    pressed = event.held != null,
+                    type = if (!event.touch) PointerType.Mouse else if (event.eraser) PointerType.Eraser else PointerType.Stylus,
+                    pressure = event.pressure,
+                    historical = event.samples.dropLast(1).map { HistoricalChange(now - (ended - it.timeMillis), it.position) },
+                ),
+            ),
+            buttons = PointerButtons(
+                isPrimaryPressed = event.held == PointerButton.Primary,
+                isSecondaryPressed = event.held == PointerButton.Secondary,
+            ),
+            keyboardModifiers = modifiers,
+            timeMillis = now,
+            nativeEvent = DesktopNativePen(event.samples),
+            button = event.button,
+        )
     }
 
     /** A wheel turned by [delta] steps (positive: down, right), each [lines] lines, unless [byPage]. */

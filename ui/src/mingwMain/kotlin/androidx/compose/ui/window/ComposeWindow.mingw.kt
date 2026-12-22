@@ -503,6 +503,24 @@ internal class Win32SystemWindow(
     /** Handles [message]; null where the system's default handling stands. */
     fun handle(message: Int, wParam: WPARAM, lParam: LPARAM): LRESULT? {
         when (message) {
+            Win32Pen.WM_POINTERENTER, Win32Pen.WM_POINTERDOWN, Win32Pen.WM_POINTERUPDATE, Win32Pen.WM_POINTERUP -> {
+                val pointer = Win32Pen.pointer(wParam)
+                // A finger's or a mouse's: Windows makes mouse messages of it.
+                if (!Win32Pen.isPen(pointer)) return null
+                penPointer = pointer
+                if (tracking) {
+                    // The pen is the pointer now, not the mouse.
+                    tracking = false
+                    owner.pointer(PointerEventType.Exit, lastX, lastY, liveModifiers())
+                }
+                pen(penInput.read(Win32Pen.readings(pointer, hwnd)))
+            }
+            Win32Pen.WM_POINTERLEAVE, Win32Pen.WM_POINTERCAPTURECHANGED -> {
+                if (penPointer != Win32Pen.pointer(wParam)) return null
+                pen(if (message == Win32Pen.WM_POINTERLEAVE) penInput.left() else penInput.lost())
+            }
+            // Windows' mouse copies of what the pen's own messages said already.
+            in WM_MOUSEFIRST..WM_MOUSEHWHEEL if penPointer != null && Win32Pen.isCopy() -> return 0
             WM_PAINT -> memScoped {
                 val paint = alloc<PAINTSTRUCT>()
                 BeginPaint(hwnd, paint.ptr)
@@ -581,7 +599,7 @@ internal class Win32SystemWindow(
                 lastY = y
                 owner.pointer(PointerEventType.Move, x, y, mods, buttons = btns)
             }
-            WM_MOUSELEAVE -> {
+            WM_MOUSELEAVE -> if (tracking) {
                 tracking = false
                 owner.pointer(PointerEventType.Exit, lastX, lastY, liveModifiers())
             }
@@ -612,6 +630,16 @@ internal class Win32SystemWindow(
             else -> return null
         }
         return 0
+    }
+
+    /** The pen that last came to the window, by Windows' id of it; null before one has. */
+    private var penPointer: UInt? = null
+    private val penInput = PenInput()
+
+    private fun pen(events: List<PenEvent>) {
+        if (events.isEmpty()) return
+        val modifiers = liveModifiers()
+        for (event in events) owner.pen(event, modifiers)
     }
 
     private fun button(pressed: Boolean, button: PointerButton, wParam: WPARAM, lParam: LPARAM) {

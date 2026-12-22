@@ -269,6 +269,7 @@ subprojects {
             for (dependency in module.api) api(coordinates(dependency))
             for (dependency in module.implementation) implementation(coordinates(dependency))
         }
+        sourceSets.getByName("commonTest").dependencies { implementation(kotlin("test")) }
         compilerOptions {
             freeCompilerArgs.addAll("-Xexpect-actual-classes", "-Xcontext-parameters")
             languageVersion.set(org.jetbrains.kotlin.gradle.dsl.KotlinVersion.KOTLIN_2_2)
