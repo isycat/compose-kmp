@@ -19,6 +19,8 @@ import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.native.concurrent.FutureState
 import kotlin.native.concurrent.TransferMode
 import kotlin.native.concurrent.Worker
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.TimeSource
 import kotlinx.cinterop.*
 import kotlinx.coroutines.Runnable
 import platform.opengl32.GL_UNSIGNED_BYTE
@@ -78,6 +80,9 @@ internal actual object WindowSystem {
         return true
     }
 }
+
+/** How long after a pen's message the mouse's moves are its copies: a pen in reach is heard of far more often. */
+private val PEN_FOLLOWED = 50.milliseconds
 
 internal object Win32 {
     val instance: HINSTANCE? = GetModuleHandleW(null)
@@ -508,6 +513,7 @@ internal class Win32SystemWindow(
                 // A finger's or a mouse's: Windows makes mouse messages of it.
                 if (!Win32Pen.isPen(pointer)) return null
                 penPointer = pointer
+                penHeard = TimeSource.Monotonic.markNow()
                 if (tracking) {
                     // The pen is the pointer now, not the mouse.
                     tracking = false
@@ -525,7 +531,7 @@ internal class Win32SystemWindow(
             }
             Win32Pen.WM_TABLET_QUERYSYSTEMGESTURESTATUS -> return Win32Pen.NO_GESTURES
             // Windows' mouse copies of what the pen's own messages said already.
-            in WM_MOUSEFIRST..WM_MOUSEHWHEEL if penPointer != null && Win32Pen.isCopy() -> return 0
+            in WM_MOUSEFIRST..WM_MOUSEHWHEEL if penPointer != null && followsPen(message, Win32Pen.isCopy()) -> return 0
             WM_PAINT -> memScoped {
                 val paint = alloc<PAINTSTRUCT>()
                 BeginPaint(hwnd, paint.ptr)
@@ -639,6 +645,25 @@ internal class Win32SystemWindow(
 
     /** The pen that last came to the window, by Windows' id of it; null before one has. */
     private var penPointer: UInt? = null
+
+    /** When it was last heard of. */
+    private var penHeard: TimeSource.Monotonic.ValueTimeMark? = null
+
+    /** Whether the last press of the mouse's left button was a copy of the pen's. */
+    private var penPressed = false
+
+    /**
+     * Whether a mouse message is of the pen: [marked] as one the system made of a pen's, or by its moment, as the system
+     * marks a drag's moves and release as a finger's. While the pen touches, and as it was just heard of, the mouse is where the pen has it. A wheel or
+     * another button is no copy unless marked: a tablet's own dial and keys turn and press them with the pen in the air.
+     */
+    private fun followsPen(message: Int, marked: Boolean): Boolean = when (message) {
+        WM_MOUSEMOVE -> marked || penInput.busy || penHeard?.let { it.elapsedNow() < PEN_FOLLOWED } == true
+        WM_LBUTTONDOWN -> (marked || penInput.busy).also { penPressed = it }
+        // A press left out has its release left out too.
+        WM_LBUTTONUP -> (marked || penInput.busy || penPressed).also { penPressed = false }
+        else -> marked
+    }
     private val penInput = PenInput()
 
     private fun pen(events: List<PenEvent>) {
