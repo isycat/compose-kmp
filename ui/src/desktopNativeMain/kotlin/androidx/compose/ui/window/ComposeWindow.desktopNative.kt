@@ -35,7 +35,6 @@ import androidx.compose.ui.platform.WindowInfoImpl
 import androidx.compose.ui.platform.registerSkikoComposeImplementation
 import androidx.compose.ui.scene.CanvasLayersComposeScene
 import androidx.compose.ui.scene.ComposeScenePointer
-import androidx.compose.ui.scene.SingleComposeSceneRenderingScope
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.IntSize
@@ -144,7 +143,7 @@ var windowPrefetch: ((NativeWindow) -> PlatformPrefetchScheduler)? = null
  */
 var windowsAppId: String? = null
 
-/** Draws each window that wants a frame; whether one drew. */
+/** Runs the frame of each window that wants one; whether one drew. A frame in which nothing changed draws nothing. */
 fun renderWindows(): Boolean {
     var drew = false
     for (window in nativeWindows.toList()) if (window.renderIfNeeded()) drew = true
@@ -174,8 +173,8 @@ object WindowGraphics {
 
     /**
      * Runs [action] once, after the frame of the window drawing now is flushed and swapped, its OpenGL context still
-     * current: where what the frame read is handed back (a semaphore signalled, then flushed). Called outside a frame, it
-     * runs after the next frame any window draws.
+     * current: where what the frame read is handed back (a semaphore signalled, then flushed). A frame in which nothing
+     * changed draws nothing, and its actions run as it ends. Called outside a frame, it runs after the next frame of any window.
      */
     fun afterFrame(action: () -> Unit) {
         drawingWindow?.afterFrame?.add(action) ?: afterNextFrame.add(action)
@@ -185,7 +184,7 @@ object WindowGraphics {
 /** The window drawing its frame now, from before its content draws until its [WindowGraphics.afterFrame] actions have run. */
 private var drawingWindow: ComposeNativeWindow? = null
 
-/** What runs after the next frame any window draws ([WindowGraphics.afterFrame] outside a frame). */
+/** What runs after the next frame of any window ([WindowGraphics.afterFrame] outside a frame). */
 private val afterNextFrame = ArrayList<() -> Unit>()
 
 /** The windows open, in the order they opened. */
@@ -278,7 +277,7 @@ internal class ComposeNativeWindow(
     private val windowInfo = WindowInfoImpl().apply { isWindowFocused = true }
     private val archComponentsOwner = DefaultArchitectureComponentsOwner()
     private val frameRecomposer = FrameRecomposer(DesktopNativeMainThread.dispatcher) { needsRender = true }
-    private val sceneRenderingScope = SingleComposeSceneRenderingScope { needsRender = true }
+    private val frames = SceneFrames { needsRender = true }
     private val emptyContext = PlatformContext.Empty()
     private val platformContext: PlatformContext = object : PlatformContext by emptyContext {
         override val windowInfo get() = this@ComposeNativeWindow.windowInfo
@@ -294,8 +293,8 @@ internal class ComposeNativeWindow(
     private val scene = CanvasLayersComposeScene(
         frameRecomposer = frameRecomposer,
         platformContext = platformContext,
-        invalidateLayout = sceneRenderingScope::onSceneInvalidation,
-        invalidateDraw = sceneRenderingScope::onSceneInvalidation,
+        invalidateLayout = frames::invalidated,
+        invalidateDraw = frames::invalidated,
     )
     /** Files another program drags over the window. */
     val fileDrag = FileDrag(scene.rootDragAndDropNode)
@@ -352,17 +351,21 @@ internal class ComposeNativeWindow(
     fun rescaled(scale: Float) {
         if (scale <= 0f || scene.density.density == scale) return
         scene.density = Density(scale)
-        needsRender = true
+        frames.lost()
     }
 
-    /** Draws the window where it wants a frame; whether it drew. */
+    /**
+     * Runs the window's frame where it wants one; whether it drew. One wanted only by what waits for a frame
+     * (withFrameNanos) draws nothing where that changes nothing.
+     */
     fun renderIfNeeded(): Boolean {
         if (!needsRender || disposed || width <= 0 || height <= 0) return false
         needsRender = false
         check(drawingWindow == null) { "a window draws its frame while another draws" }
         drawingWindow = this
+        val drew: Boolean
         try {
-            drawFrame()
+            drew = runFrame()
             // After the swap, the window's OpenGL context still current: what its frame read is handed back. What these
             // ask to run after the frame runs after the window's next.
             val after = afterFrame.toList() + afterNextFrame
@@ -372,23 +375,35 @@ internal class ComposeNativeWindow(
         } finally {
             drawingWindow = null
         }
-        return true
+        return drew
     }
 
-    /** The frame drawn and shown: on the window's OpenGL framebuffer, or as pixels before its OpenGL is ready. */
-    private fun drawFrame() {
-        if (context == null && !system.openGlReady) {
-            val bitmap = Bitmap()
-            try {
-                bitmap.allocN32Pixels(width, height)
-                draw(org.jetbrains.skia.Canvas(bitmap))
-                system.showPixels(bitmap.readPixels() ?: error("Skia read no pixels from the window's frame"), width, height)
-            } finally {
-                bitmap.close()
-            }
-            return
+    /** Runs the frame and shows what it draws: on the window's OpenGL framebuffer, or as pixels before its OpenGL is ready. */
+    private fun runFrame(): Boolean {
+        val byOpenGl = context != null || system.openGlReady
+        // Current before anything of the frame runs, as what leaves the composition may free what it held there.
+        if (byOpenGl) system.makeCurrent()
+        val size = IntSize(width, height)
+        windowInfo.containerSize = size
+        windowInfo.containerDpSize = size.toSize().toDpSize(scene.density)
+        return frames.run(scene, frameRecomposer, start.elapsedNow().inWholeNanoseconds) {
+            // What ran in the frame may have closed the window.
+            if (!disposed) if (byOpenGl) drawByOpenGl() else drawByCpu()
         }
-        system.makeCurrent()
+    }
+
+    private fun drawByCpu() {
+        val bitmap = Bitmap()
+        try {
+            bitmap.allocN32Pixels(width, height)
+            draw(org.jetbrains.skia.Canvas(bitmap))
+            system.showPixels(bitmap.readPixels() ?: error("Skia read no pixels from the window's frame"), width, height)
+        } finally {
+            bitmap.close()
+        }
+    }
+
+    private fun drawByOpenGl() {
         val context = context ?: DirectContext.makeGL().also {
             context = it
             system.swapsAtOnce()
@@ -406,20 +421,15 @@ internal class ComposeNativeWindow(
         system.swap()
     }
 
-    /** The scene's frame drawn on [canvas]. */
+    /** The scene's picture drawn on [canvas]. */
     private fun draw(canvas: org.jetbrains.skia.Canvas) {
         canvas.clear(0)
-        val size = IntSize(width, height)
-        windowInfo.containerSize = size
-        windowInfo.containerDpSize = size.toSize().toDpSize(scene.density)
-        with(sceneRenderingScope) {
-            scene.render(frameRecomposer, canvas.asComposeCanvas(), start.elapsedNow().inWholeNanoseconds)
-        }
+        scene.draw(canvas.asComposeCanvas())
     }
 
     /** The window's content was lost: it draws again. */
     fun exposed() {
-        needsRender = true
+        frames.lost()
     }
 
     /** The window is now [w] by [h] device pixels. */
@@ -430,7 +440,7 @@ internal class ComposeNativeWindow(
         surface?.close(); surface = null
         target?.close(); target = null
         scene.size = IntSize(w, h)
-        needsRender = true
+        frames.lost()
     }
 
     /** The person asked the system to close the window. */
