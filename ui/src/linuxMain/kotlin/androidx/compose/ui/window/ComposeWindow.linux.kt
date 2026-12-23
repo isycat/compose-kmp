@@ -74,6 +74,7 @@ internal object X11 {
     val windows = LinkedHashMap<ULong, X11SystemWindow>()
     /** The display's clipboard, the windows' clipboard unless the program gives its own (systemClipboard). */
     val clipboard = X11Clipboard(display).also { if (systemClipboard == null) systemClipboard = it }
+    val dropAtoms = X11Drop.Atoms(display)
     private val cursors = HashMap<Int, Cursor>()
 
     /** The screen's refreshes, where the server has Present. */
@@ -158,7 +159,7 @@ internal class X11SystemWindow(
             val set = alloc<XSetWindowAttributes>()
             set.colormap = XCreateColormap(display, root, visual.pointed.visual, AllocNone)
             set.event_mask = ExposureMask or KeyPressMask or KeyReleaseMask or ButtonPressMask or ButtonReleaseMask or
-                PointerMotionMask or StructureNotifyMask or FocusChangeMask or EnterWindowMask or LeaveWindowMask
+                PointerMotionMask or StructureNotifyMask or FocusChangeMask or EnterWindowMask or LeaveWindowMask or PropertyChangeMask
             XCreateWindow(
                 display, root, 0, 0, width.toUInt(), height.toUInt(), 0u, visual.pointed.depth, InputOutput.toUInt(),
                 visual.pointed.visual, (CWColormap or CWEventMask).toULong(), set.ptr,
@@ -273,8 +274,10 @@ internal class X11SystemWindow(
         when (event.type) {
             Expose -> owner.exposed()
             ConfigureNotify -> owner.resized(event.xconfigure.width, event.xconfigure.height)
-            ClientMessage -> if (event.xclient.message_type == X11.wmProtocols &&
+            ClientMessage -> if (!drop.message(event.xclient) && event.xclient.message_type == X11.wmProtocols &&
                 event.xclient.data.l[0].toULong() == X11.wmDeleteWindow) owner.closeRequested()
+            SelectionNotify -> drop.answered(event.xselection)
+            PropertyNotify -> drop.propertyChanged(event.xproperty)
             FocusIn -> { owner.focused(true); input?.let { XSetICFocus(it) } }
             FocusOut -> { owner.focused(false); input?.let { XUnsetICFocus(it) } }
             MotionNotify -> pointer(PointerEventType.Move, event.xmotion.x, event.xmotion.y, event.xmotion.state)
@@ -291,6 +294,9 @@ internal class X11SystemWindow(
         mouseOver = type != PointerEventType.Exit
         owner.pointer(type, x.toFloat(), y.toFloat(), modifiers(state), button)
     }
+
+    /** Files dragged onto the window from another program. */
+    private val drop = X11Drop(display, id, owner.fileDrag)
 
     private val pen = PenInput()
 

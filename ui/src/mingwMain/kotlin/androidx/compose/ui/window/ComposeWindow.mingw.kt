@@ -346,6 +346,7 @@ internal class Win32SystemWindow(
     private var cursor: HCURSOR? = LoadCursorW(null, IDC_ARROW)
     private var tracking = false
     private var drawn = false
+    private var takesDrops = false
     private var cloaked = false
     private var drewByCpu = false
     private var inSizeMove = false
@@ -372,6 +373,8 @@ internal class Win32SystemWindow(
         drawFirst()
         // Where nothing drew (no size to draw at).
         uncloak()
+        // Once the window is seen: setting up OLE would hold up a program's first window.
+        DesktopNativeMainThread.dispatcher.dispatch(EmptyCoroutineContext, Runnable { if (!owner.disposed) takesDrops = Win32Drop.accept(hwnd) })
     }
 
     private fun uncloak() {
@@ -498,11 +501,24 @@ internal class Win32SystemWindow(
     }
 
     override fun destroy() {
+        if (takesDrops) Win32Drop.refuse(hwnd)
         Win32.windows.remove(hwnd.rawValue.toLong())
         wglMakeCurrent(null, null)
         wglDeleteContext(context())
         ReleaseDC(hwnd, dc)
         DestroyWindow(hwnd)
+    }
+
+    /** Files dragged onto the window from another program ([Win32Drop]). */
+    val fileDrag: FileDrag get() = owner.fileDrag
+
+    /** A place on the screen, in the window. */
+    fun inWindow(x: Int, y: Int): Offset = memScoped {
+        val point = alloc<POINT>()
+        point.x = x
+        point.y = y
+        ScreenToClient(hwnd, point.ptr)
+        Offset(point.x.toFloat(), point.y.toFloat())
     }
 
     /** Handles [message]; null where the system's default handling stands. */

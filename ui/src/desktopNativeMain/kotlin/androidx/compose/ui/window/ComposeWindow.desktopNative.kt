@@ -297,6 +297,9 @@ internal class ComposeNativeWindow(
         invalidateLayout = sceneRenderingScope::onSceneInvalidation,
         invalidateDraw = sceneRenderingScope::onSceneInvalidation,
     )
+    /** Files another program drags over the window. */
+    val fileDrag = FileDrag(scene.rootDragAndDropNode)
+
     internal val system: SystemWindow = WindowSystem.open(this, title, width, height)
     internal var context: DirectContext? = null
         private set

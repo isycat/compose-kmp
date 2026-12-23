@@ -35,18 +35,24 @@ internal class X11Clipboard(private val display: CPointer<Display>) : DesktopNat
     }
 
     override fun setText(text: String?) {
-        val bytes = text?.encodeToByteArray()
-        hold(if (bytes == null) emptyMap() else mapOf(utf8 to bytes, XA_STRING to bytes))
+        hold(textTargets(text))
     }
 
-    override fun setFiles(paths: List<String>) {
+    private fun textTargets(text: String?): Map<Atom, ByteArray> {
+        val bytes = text?.encodeToByteArray() ?: return emptyMap()
+        return mapOf(utf8 to bytes, XA_STRING to bytes)
+    }
+
+    override fun setFiles(paths: List<String>) = setFiles(paths, null)
+
+    override fun setFiles(paths: List<String>, text: String?) {
         val uris = paths.map { FileUris.encode(it) }
         hold(
             if (uris.isEmpty()) emptyMap()
             else mapOf(
                 uriList to uris.joinToString("") { "$it\r\n" }.encodeToByteArray(),
                 gnomeFiles to ("copy\n" + uris.joinToString("\n")).encodeToByteArray(),
-            ),
+            ) + textTargets(text),
         )
     }
 

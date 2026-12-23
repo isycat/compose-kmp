@@ -22,6 +22,12 @@ interface DesktopNativeClipboard {
 
     /** Puts [paths] on the clipboard as a file list, as a file manager copies files, which replaces what it held. */
     fun setFiles(paths: List<String>) {}
+
+    /**
+     * Puts [paths] on the clipboard as a file list and [text] beside them, what a program that takes no files pastes (a text
+     * field); null puts the files alone. A clipboard that holds one of the two at a time keeps the files.
+     */
+    fun setFiles(paths: List<String>, text: String?) = setFiles(paths)
 }
 
 /** The clipboard the window's host gives ([DesktopNativeClipboard]). */

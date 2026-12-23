@@ -15,21 +15,26 @@ internal class Win32Clipboard(private val owner: HWND) : DesktopNativeClipboard 
         try {
             EmptyClipboard()
             if (text == null) return
-            val units = text.length + 1
-            val memory = GlobalAlloc(GMEM_MOVEABLE.toUInt(), (units * 2).convert()) ?: return
-            val target = GlobalLock(memory)?.reinterpret<UShortVar>()
-            if (target == null) {
-                GlobalFree(memory)
-                return
-            }
-            for (i in text.indices) target[i] = text[i].code.toUShort()
-            target[text.length] = 0u
-            GlobalUnlock(memory)
-            // The clipboard owns the memory once it takes it; where it does not, it is ours to free.
-            if (SetClipboardData(CF_UNICODETEXT.toUInt(), memory) == null) GlobalFree(memory)
+            putText(text)
         } finally {
             CloseClipboard()
         }
+    }
+
+    /** Puts [text] on the clipboard, open and emptied, beside what it was given since. */
+    private fun putText(text: String) {
+        val units = text.length + 1
+        val memory = GlobalAlloc(GMEM_MOVEABLE.toUInt(), (units * 2).convert()) ?: return
+        val target = GlobalLock(memory)?.reinterpret<UShortVar>()
+        if (target == null) {
+            GlobalFree(memory)
+            return
+        }
+        for (i in text.indices) target[i] = text[i].code.toUShort()
+        target[text.length] = 0u
+        GlobalUnlock(memory)
+        // The clipboard owns the memory once it takes it; where it does not, it is ours to free.
+        if (SetClipboardData(CF_UNICODETEXT.toUInt(), memory) == null) GlobalFree(memory)
     }
 
     override fun text(): String? {
@@ -47,7 +52,9 @@ internal class Win32Clipboard(private val owner: HWND) : DesktopNativeClipboard 
         }
     }
 
-    override fun setFiles(paths: List<String>) {
+    override fun setFiles(paths: List<String>) = setFiles(paths, null)
+
+    override fun setFiles(paths: List<String>, text: String?) {
         if (OpenClipboard(owner) == 0) return
         try {
             EmptyClipboard()
@@ -64,15 +71,16 @@ internal class Win32Clipboard(private val owner: HWND) : DesktopNativeClipboard 
             }
             target.reinterpret<UIntVar>()[0] = DROPFILES_SIZE.toUInt()
             target.reinterpret<UIntVar>()[4] = 1u
-            val text = (target + DROPFILES_SIZE)!!.reinterpret<UShortVar>()
+            val list = (target + DROPFILES_SIZE)!!.reinterpret<UShortVar>()
             var at = 0
             for (name in names) {
-                for (c in name) text[at++] = c.code.toUShort()
-                text[at++] = 0u
+                for (c in name) list[at++] = c.code.toUShort()
+                list[at++] = 0u
             }
-            text[at] = 0u
+            list[at] = 0u
             GlobalUnlock(memory)
             if (SetClipboardData(CF_HDROP.toUInt(), memory) == null) GlobalFree(memory)
+            text?.let(::putText)
         } finally {
             CloseClipboard()
         }
