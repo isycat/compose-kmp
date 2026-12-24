@@ -14,17 +14,23 @@ fun main(arguments: Array<String>) {
     val count = arguments[0].toInt()
     var byOpenGl = 0
     repeat(count) {
-        var last = false
+        var last = false; val opened = kotlin.time.TimeSource.Monotonic.markNow(); var shown = -1L; var gl = -1L; var before = 0L; var gap = 0L
         Window("Starts", DpSize(900.dp, 650.dp)) {
             var time by remember { mutableStateOf(0) }
             LaunchedEffect(Unit) {
-                delay(500)
-                time = 1
+                while (opened.elapsedNow().inWholeMilliseconds < 700) withFrameNanos { time++ }
+                println("TIME shown $shown opengl $gl gap ${gap / 1000}")
+                time++
                 delay(60)
                 if (last) byOpenGl++
                 window.close()
             }
-            Layout({}, Modifier.drawBehind { last = time >= 0 && WindowGraphics.context != null; drawRect(Color(0xff3467eb)) }) { _, c -> layout(c.maxWidth, c.maxHeight) {} }
+            Layout({}, Modifier.drawBehind { last = time >= 0 && WindowGraphics.context != null
+                val now = opened.elapsedNow().inWholeMicroseconds
+                if (shown < 0) shown = now / 1000 else gap = maxOf(gap, now - before)
+                before = now
+                if (last && gl < 0) gl = now / 1000
+                 drawRect(Color(0xff3467eb)) }) { _, c -> layout(c.maxWidth, c.maxHeight) {} }
         }
         runWindows()
     }
