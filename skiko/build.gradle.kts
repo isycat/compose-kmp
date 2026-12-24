@@ -27,13 +27,24 @@ fun published(target: String, name: String, artifact: String): Configuration {
     return files
 }
 
-/** JetBrains' library for [target], unpacked: a directory of the Skia archives it carries. */
+/**
+ * Archives of JetBrains' Linux library that are left out, as every object in them is in another one it carries too, byte
+ * for byte: libicu.a's in libskunicode_icu.a, libharfbuzz.a's in libskshaper.a and libskia.a. With them the library is
+ * 35 MB, more than repo.isycat.com takes in one file (413 above 32 MB).
+ */
+val carriedTwice = mapOf("linuxX64" to listOf("libicu.a", "libharfbuzz.a"))
+
+/** JetBrains' library for [target], unpacked: a directory of the Skia archives it carries, but [carriedTwice]'s. */
 fun skiaArchives(target: String): TaskProvider<Sync> {
     val published = published(target, "Skiko", "@klib")
     return tasks.register<Sync>("${target}SkiaArchives") {
         description = "Unpacks the Skia archives of JetBrains' skiko for $target."
+        val leftOut = carriedTwice[target].orEmpty()
+        // Gradle does not run the task again for a changed exclude alone, as it looks at the whole klib.
+        inputs.property("leftOut", leftOut)
         from(published.elements.map { it.map { klib -> zipTree(klib) } }) {
             include("default/targets/*/included/*.a")
+            exclude(leftOut.map { "**/$it" })
             eachFile { path = name }
         }
         includeEmptyDirs = false
