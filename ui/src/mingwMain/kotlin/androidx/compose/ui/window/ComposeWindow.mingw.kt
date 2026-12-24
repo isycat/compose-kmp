@@ -20,6 +20,7 @@ import kotlin.native.concurrent.FutureState
 import kotlin.native.concurrent.TransferMode
 import kotlin.native.concurrent.Worker
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 import kotlinx.cinterop.*
 import kotlinx.coroutines.Runnable
@@ -302,6 +303,14 @@ private class OpenGlSetup(hwnd: HWND, dc: HDC) {
     }
 
     private companion object {
+        /**
+         * How long a refused call is asked again. Windows refuses OpenGL's calls for a window now and then, whatever the
+         * graphics driver (seen with Windows' own OpenGL and with Mesa's), when they fall in the moment another thread
+         * shows, moves or cloaks that window, and takes them within a millisecond or so after. The main thread does just
+         * that as a window opens.
+         */
+        val REFUSED_FOR = 2.seconds
+
         fun setUp(dc: HDC): Made {
             memScoped {
                 val format = alloc<PIXELFORMATDESCRIPTOR>()
@@ -314,16 +323,30 @@ private class OpenGlSetup(hwnd: HWND, dc: HDC) {
                 format.cDepthBits = 24u
                 format.cStencilBits = 8u
                 format.iLayerType = PFD_MAIN_PLANE.convert()
-                val chosen = ChoosePixelFormat(dc, format.ptr)
-                if (chosen == 0 || SetPixelFormat(dc, chosen, format.ptr) == 0) {
-                    return Made(0, "The window's device offers no OpenGL pixel format with 8-bit colour and stencil: ${GetLastError()}")
-                }
+                var chosen = 0
+                untilTaken { ChoosePixelFormat(dc, format.ptr).also { chosen = it } != 0 }
+                    ?.let { return Made(0, "The window's device offers no OpenGL pixel format with 8-bit colour and stencil: $it") }
+                untilTaken { SetPixelFormat(dc, chosen, format.ptr) != 0 }
+                    ?.let { return Made(0, "The window took no OpenGL pixel format: $it") }
             }
-            val gl = wglCreateContext(dc) ?: return Made(0, "No OpenGL context for the window: ${GetLastError()}")
+            var gl: HGLRC? = null
+            untilTaken { wglCreateContext(dc).also { gl = it } != null }?.let { return Made(0, "No OpenGL context for the window: $it") }
             // The driver readies the context as it is first made current; the main thread then takes it over.
-            wglMakeCurrent(dc, gl)
+            untilTaken { wglMakeCurrent(dc, gl) != 0 }
             wglMakeCurrent(null, null)
             return Made(gl.rawValue.toLong(), null)
+        }
+
+        /** Runs [call] until it says that Windows took it: null then, or Windows' error once it was refused for [REFUSED_FOR]. */
+        inline fun untilTaken(call: () -> Boolean): UInt? {
+            if (call()) return null
+            val refused = TimeSource.Monotonic.markNow()
+            while (true) {
+                Sleep(1u)
+                if (call()) return null
+                val error = GetLastError()
+                if (refused.elapsedNow() > REFUSED_FOR) return error
+            }
         }
     }
 }
