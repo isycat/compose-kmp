@@ -41,20 +41,23 @@ static void busily(HWND h,const char*m,int i){UINT k=SWP_NOZORDER|SWP_NOACTIVATE
 // A worker asks for a format over and over for 1.5 s, never setting it, while the main thread does one thing over and over.
 static volatile int stop;static HDC asked;
 struct asks{long n,bad,setbad;DWORD err;double longest;long run,maxrun;int describe;};
-static DWORD WINAPI asker(void*a){struct asks*s=a;PIXELFORMATDESCRIPTOR p;double since=0;while(!stop){pfd(&p);SetLastError(0);int c;if(s->describe){PIXELFORMATDESCRIPTOR q;c=DescribePixelFormat(asked,1,sizeof q,&q);}else c=ChoosePixelFormat(asked,&p);DWORD e=GetLastError();s->n++;
-  if(s->n%4==0)Sleep(1);
+static int format;static HGLRC kept;
+static int own(void){HGLRC g=wglCreateContext(asked);if(g)wglDeleteContext(g);return g!=0;}
+static int current(void){int r=wglMakeCurrent(asked,kept);DWORD e=GetLastError();wglMakeCurrent(0,0);SetLastError(e);return r;}
+static DWORD WINAPI asker(void*a){struct asks*s=a;PIXELFORMATDESCRIPTOR p;double since=0;while(!stop){pfd(&p);SetLastError(0);int c;if(s->describe>1)c=s->describe==2?SetPixelFormat(asked,format,&p):s->describe==3?own():s->describe==4?current():0;else if(s->describe){PIXELFORMATDESCRIPTOR q;c=DescribePixelFormat(asked,1,sizeof q,&q);}else c=ChoosePixelFormat(asked,&p);DWORD e=GetLastError();s->n++;
+  if(s->n%64==0)Sleep(1);
   if(!c){s->bad++;s->err=e;if(!since)since=now();s->run++;if(s->run>s->maxrun)s->maxrun=s->run;}else{if(since){double d=now()-since;if(d>s->longest)s->longest=d;since=0;}s->run=0;}}return 0;}
-static void many(const char*what,int describe,int other){stop=0;HWND h=make();HWND h2=other?make():0;asked=GetDC(other?h2:h);struct asks s={0};s.describe=describe;HANDLE t=CreateThread(0,0,asker,&s,0,0);
+static void many(const char*what,int describe,int other){stop=0;HWND h=make();HWND h2=other?make():0;asked=GetDC(other?h2:h);struct asks s={0};s.describe=describe;if(describe>1){PIXELFORMATDESCRIPTOR p;pfd(&p);format=ChoosePixelFormat(asked,&p);SetPixelFormat(asked,format,&p);kept=wglCreateContext(asked);}HANDLE t=CreateThread(0,0,asker,&s,0,0);
   if(strcmp(what,"showhide")&&strcmp(what,"nothing"))ShowWindow(h,SW_SHOWNORMAL);
-  double b=now();int i=0;for(;now()-b<1500;i++){if(!strcmp(what,"showhide"))ShowWindow(h,i&1?SW_HIDE:SW_SHOWNORMAL);else if(!strcmp(what,"nothing"))Sleep(5);else busily(h,what,i);MSG m;while(PeekMessageW(&m,0,0,0,PM_REMOVE))DispatchMessageW(&m);}
-  stop=1;while(WaitForSingleObject(t,5)){MSG m;while(PeekMessageW(&m,0,0,0,PM_REMOVE))DispatchMessageW(&m);}
-  printf("MANY %-10s %s%s acts %d asks %ld refused %ld error %lu longest %.2f ms, %ld in a row\n",what,describe?"describe":"choose",other?" other window":"",i,s.n,s.bad,s.err,s.longest,s.maxrun);fflush(stdout);DestroyWindow(h);if(h2)DestroyWindow(h2);}
+  double b=now();int i=0;for(;now()-b<1500;i++){if(!strcmp(what,"showhide"))ShowWindow(h,i&1?SW_HIDE:SW_SHOWNORMAL);else if(!strcmp(what,"nothing"))Sleep(5);else busily(h,what,i);MSG m;for(int k=0;k<20&&PeekMessageW(&m,0,0,0,PM_REMOVE);k++)DispatchMessageW(&m);if(i%8==0)Sleep(1);}
+  stop=1;while(WaitForSingleObject(t,5)){MSG m;for(int k=0;k<20&&PeekMessageW(&m,0,0,0,PM_REMOVE);k++)DispatchMessageW(&m);}
+  printf("MANY %-10s %s%s acts %d asks %ld refused %ld error %lu longest %.2f ms, %ld in a row\n",what,(const char*[]){"choose","describe","set","create","current"}[describe],other?" other window":"",i,s.n,s.bad,s.err,s.longest,s.maxrun);fflush(stdout);DestroyWindow(h);if(h2)DestroyWindow(h2);}
 static void once(const char*w){ // the driver behind it
   HWND h=make();HDC d=GetDC(h);PIXELFORMATDESCRIPTOR p;pfd(&p);int c=ChoosePixelFormat(d,&p);SetPixelFormat(d,c,&p);HGLRC g=wglCreateContext(d);wglMakeCurrent(d,g);printf("MANY driver %s %s\n",glGetString(GL_VENDOR),glGetString(GL_RENDERER));wglMakeCurrent(0,0);wglDeleteContext(g);DestroyWindow(h);}
 int main(int c,char**v){QueryPerformanceFrequency(&f);QueryPerformanceCounter(&t0);const char*mode=v[1];
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   WNDCLASSEXW k={sizeof k};k.style=CS_OWNDC|CS_HREDRAW|CS_VREDRAW;k.lpfnWndProc=proc;k.hInstance=GetModuleHandleW(0);k.lpszClassName=L"Trial";RegisterClassExW(&k);
-  if(!strcmp(mode,"many")){if(c<3){once("");return 0;}many(v[2],c>3&&v[3][0]=='d',c>3&&v[3][0]=='o');return 0;}
+  if(!strcmp(mode,"many")){if(c<3){once("");return 0;}many(v[2],c>3?v[3][0]=='d'?1:v[3][0]=='s'?2:v[3][0]=='c'?3:v[3][0]=='m'?4:0:0,c>3&&v[3][0]=='o');return 0;}
   int two=!strcmp(mode,"two"),quiet=!strcmp(mode,"quiet"),single=!strcmp(mode,"single"),hidden=!strcmp(mode,"hidden");
   int busy=!strncmp(mode,"busy",4);
   HWND h=make();HDC dc=GetDC(h);HANDLE t[2];int n=0;
