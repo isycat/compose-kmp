@@ -1,0 +1,24 @@
+name: Trial
+on:
+  push:
+    branches: [ 'rbt/project-thread-epe906-trial' ]
+permissions: { contents: read }
+jobs:
+  trial:
+    strategy: { fail-fast: false, matrix: { machine: [ 1, 2, 3, 4, 5, 6, 7, 8 ] } }
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - shell: bash
+        run: .github/trial/windows-opengl.sh
+      - shell: bash
+        run: |
+          which gcc || { /c/msys64/usr/bin/pacman.exe -S --noconfirm --needed mingw-w64-ucrt-x86_64-gcc; export PATH=/c/msys64/ucrt64/bin:$PATH; }
+          gcc -O1 -static -o gl.exe trial/gl.c -lopengl32 -lgdi32 -ldwmapi -luser32
+          declare -A bad
+          for i in $(seq 1 40); do for m in app quiet hidden single two; do
+            rc=0; ./gl.exe $m > out.txt || rc=$?
+            if [ $rc != 0 ]; then bad[$m]=$(( ${bad[$m]:-0} + 1 )); echo "RESULT $m $i rc $rc"; sed 's/^/RESULT /' out.txt; elif [ $i -le 2 ]; then echo "RESULT $m $i"; sed 's/^/RESULT /' out.txt; fi
+          done; done
+          for m in app quiet hidden single two; do echo "TOTAL $m ${bad[$m]:-0} of 40"; done
