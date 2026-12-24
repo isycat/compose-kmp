@@ -162,6 +162,7 @@ subprojects {
 
 subprojects {
     composekmp.LinuxLibraries.apply(this)
+    dependencies.components.withModule("org.jetbrains.skiko:skiko", SkikoForWindows::class.java)
     val module = modules[name] ?: return@subprojects
     configurations.configureEach {
         resolutionStrategy.dependencySubstitution {
@@ -169,7 +170,6 @@ subprojects {
             substitute(module("com.isycat.compose:skiko-mingwx64")).using(module("com.isycat.compose:skiko-mingwx64:0.156.1-2"))
         }
     }
-    dependencies.components.withModule("org.jetbrains.skiko:skiko", SkikoForWindows::class.java)
     apply(plugin = "org.jetbrains.kotlin.multiplatform")
     apply(plugin = "org.jetbrains.kotlin.plugin.compose")
     apply(plugin = "maven-publish")
