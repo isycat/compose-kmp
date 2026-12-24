@@ -1,7 +1,3 @@
-import org.gradle.api.artifacts.CacheableRule
-import org.gradle.api.artifacts.ComponentMetadataContext
-import org.gradle.api.artifacts.ComponentMetadataRule
-import org.gradle.api.attributes.Attribute
 import org.jetbrains.kotlin.gradle.dsl.KotlinMultiplatformExtension
 import javax.inject.Inject
 
@@ -59,6 +55,8 @@ class Module(
     val optIns: List<String> = emptyList(),
     val sharedFromMacos: List<String> = emptyList(),
     val replaced: Map<String, List<String>> = emptyMap(),
+    /** Whether src/desktopNativeMain has an API of its own (`Window`), and not only what upstream expects of a system. */
+    val desktopApi: Boolean = false,
 )
 
 val collection = "androidx.collection:collection:1.6.0"
@@ -69,10 +67,10 @@ val collectionInternal = "org.jetbrains.compose.collection-internal:collection:1
 val annotationInternal = "org.jetbrains.compose.annotation-internal:annotation:1.10.0"
 val atomicfu = "org.jetbrains.kotlinx:atomicfu:0.28.0"
 val coroutines = "org.jetbrains.kotlinx:kotlinx-coroutines-core:1.9.0"
-val skiko = "org.jetbrains.skiko:skiko:${libs.versions.skiko.get()}"
+val skiko = ":skiko"
 
 val modules = mapOf(
-    "ui-util" to Module("compose/ui/ui-util", implementation = listOf(collection, runtime, atomicfu)),
+    "ui-util" to Module("compose/ui/ui-util", implementation = listOf(collection, runtime, atomicfu), desktopApi = true),
     "ui-geometry" to Module("compose/ui/ui-geometry", api = listOf(annotation), implementation = listOf(runtime, ":ui-util")),
     "ui-unit" to Module(
         "compose/ui/ui-unit", api = listOf(annotation, ":ui-geometry"),
@@ -113,6 +111,7 @@ val modules = mapOf(
         optIns = listOf("androidx.compose.ui.ExperimentalComposeUiApi", "androidx.compose.ui.InternalComposeUiApi"),
         replaced = mapOf("nonJvmMain" to listOf("androidx/compose/ui/Actuals.nonJvm.kt")),
         sharedFromMacos = listOf("Key.macos.kt"),
+        desktopApi = true,
     ),
     "animation-core" to Module(
         "compose/animation/animation-core", api = listOf(coroutines),
@@ -139,13 +138,17 @@ val modules = mapOf(
     ),
 )
 
-fun coordinates(dependency: String): String {
-    val name = dependency.removePrefix(":").takeIf { it != dependency } ?: return dependency
-    return "${jetbrainsModule(name)}:$composeVersion"
-}
+/** A module of this build by its project, so that what is published names it as com.isycat.compose's, and any other as it is. */
+fun Project.dependency(notation: String): Any = if (notation.startsWith(":")) project(notation) else notation
 
 fun jetbrainsModule(name: String): String =
     "org.jetbrains.compose.${modules.getValue(name).upstream.split('/')[1]}:$name"
+
+/** This build's modules by the names of JetBrains'. */
+val ours = modules.keys.associate { jetbrainsModule(it) to ":$it" } + ("org.jetbrains.skiko:skiko" to ":skiko")
+
+/** The system's libraries each module calls on Linux. */
+val linuxLibraries = mapOf("ui" to listOf("libX11.so.6", "libX11-xcb.so.1", "libxcb.so.1", "libxcb-present.so.0", "libGL.so.1"))
 
 // Snapshots always overwrite in-place on repo.isycat.com; immutable releases skip if already uploaded.
 subprojects {
@@ -163,14 +166,12 @@ subprojects {
 subprojects {
     composekmp.LinuxLibraries.apply(this)
     val module = modules[name] ?: return@subprojects
-    configurations.configureEach {
+    configurations.matching { !it.name.startsWith(composekmp.PlainModules.UPSTREAM) }.configureEach {
         resolutionStrategy.dependencySubstitution {
             for (other in modules.keys) substitute(module(jetbrainsModule(other))).using(project(":$other"))
-            for (target in listOf("linuxx64", "mingwx64")) substitute(module("com.isycat.compose:skiko-$target")).using(project(":skiko"))
+            substitute(module("org.jetbrains.skiko:skiko")).using(project(":skiko"))
         }
     }
-    dependencies.components.withModule("org.jetbrains.skiko:skiko", SkikoForWindows::class.java)
-    dependencies.components.withModule("org.jetbrains.skiko:skiko-linuxx64", SkikoForLinux::class.java)
     apply(plugin = "org.jetbrains.kotlin.multiplatform")
     apply(plugin = "org.jetbrains.kotlin.plugin.compose")
     apply(plugin = "maven-publish")
@@ -211,6 +212,10 @@ subprojects {
     }
     group = "com.isycat.compose"
     version = publishVersion
+    composekmp.PlainModules.apply(
+        project, "${jetbrainsModule(name)}:$composeVersion", ours, own = setOf("linux_x64", "mingw_x64"),
+        desktop = "desktopNativeMain".takeIf { module.desktopApi },
+    )
     val upstream = rootProject.tasks.named("composeSources").map { sources.get().dir("${module.upstream}/src") }
     val sharedFromMacos = tasks.register<Sync>("sharedFromMacos") {
         dependsOn(composeSources)
@@ -230,6 +235,7 @@ subprojects {
                 }
             }
         }
+        linuxLibraries[project.name]?.let { composekmp.LinuxLibraries.carry(project, linuxX64(), it) }
         @OptIn(org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi::class)
         applyHierarchyTemplate {
             common {
@@ -267,8 +273,8 @@ subprojects {
             }
         }
         sourceSets.getByName("commonMain").dependencies {
-            for (dependency in module.api) api(coordinates(dependency))
-            for (dependency in module.implementation) implementation(coordinates(dependency))
+            for (dependency in module.api) api(dependency(dependency))
+            for (dependency in module.implementation) implementation(dependency(dependency))
         }
         sourceSets.getByName("commonTest").dependencies { implementation(kotlin("test")) }
         compilerOptions {
@@ -278,35 +284,4 @@ subprojects {
         }
     }
     tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompilationTask<*>>().configureEach { dependsOn(composeSources) }
-    tasks.matching { it.name.startsWith("compile") && it.name.endsWith("KotlinMetadata") }.configureEach { enabled = false }
-}
-
-@CacheableRule
-abstract class SkikoForWindows : ComponentMetadataRule {
-    override fun execute(context: ComponentMetadataContext) {
-        val version = context.details.id.version
-        context.details.addVariant("mingwX64ApiElements-published") {
-            attributes {
-                attribute(Attribute.of("org.gradle.category", String::class.java), "library")
-                attribute(Attribute.of("org.gradle.jvm.environment", String::class.java), "non-jvm")
-                attribute(Attribute.of("org.gradle.usage", String::class.java), "kotlin-api")
-                attribute(Attribute.of("org.jetbrains.kotlin.platform.type", String::class.java), "native")
-                attribute(Attribute.of("org.jetbrains.kotlin.native.target", String::class.java), "mingw_x64")
-            }
-            withDependencies { add("com.isycat.compose:skiko-mingwx64:$version") }
-        }
-    }
-}
-
-/** Our build of skiko in the place of the library JetBrains publishes for Linux. */
-@CacheableRule
-abstract class SkikoForLinux : ComponentMetadataRule {
-    override fun execute(context: ComponentMetadataContext) {
-        val version = context.details.id.version
-        context.details.withVariant("linuxX64ApiElements-published") {
-            // Gradle keeps a variant's files where a rule removes them and adds none: the pom, which no compiler reads, is one.
-            withFiles { removeAllFiles(); addFile("skiko-linuxx64-$version.pom") }
-            withDependencies { add("com.isycat.compose:skiko-linuxx64:$version") }
-        }
-    }
 }

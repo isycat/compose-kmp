@@ -7,7 +7,7 @@ apply(plugin = "org.jetbrains.kotlin.multiplatform")
 apply(plugin = "maven-publish")
 
 group = "com.isycat.compose"
-val skikoRevision = providers.gradleProperty("skikoRevision").orElse("1").get()
+val skikoRevision = providers.gradleProperty("skikoRevision").orElse("4").get()
 version = providers.gradleProperty("skikoPublishVersion").orElse("${libs.versions.skiko.get()}-$skikoRevision").get()
 
 val skiaWindows: String? = providers.gradleProperty("ditto.skia.windows").orNull
@@ -84,7 +84,7 @@ configure<KotlinMultiplatformExtension> {
     // JetBrains' cinterop library names the frameworks Skia needs; a program takes it from JetBrains, beside this library.
     val frameworks = published("macosArm64", "SkikoCinterop", ":cinterop-skiko@klib")
     macosArm64 { compilations.configureEach { compileDependencyFiles += frameworks } }
-    linuxX64 { binaries.all { linkerOpts("-lfontconfig") } }
+    composekmp.LinuxLibraries.carry(project, linuxX64(), listOf("libfontconfig.so.1"))
     mingwX64 {
         if (skiaWindows != null) {
             compilations.getByName("main").compileTaskProvider.configure {
@@ -128,7 +128,6 @@ configure<KotlinMultiplatformExtension> {
     compilerOptions { freeCompilerArgs.add("-Xexpect-actual-classes") }
 }
 tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompilationTask<*>>().configureEach { dependsOn(skikoSources) }
-tasks.matching { it.name.startsWith("compile") && it.name.endsWith("KotlinMetadata") }.configureEach { enabled = false }
 
 val runtimeZip = tasks.register<Zip>("skiaWindowsRuntime") {
     description = "Packs Skia's Windows DLL, ICU's data, and third-party notices for mingwX64 consumers."
@@ -137,6 +136,9 @@ val runtimeZip = tasks.register<Zip>("skiaWindowsRuntime") {
     archiveClassifier.set("runtime")
     destinationDirectory.set(layout.buildDirectory.dir("skia-windows-runtime"))
 }
+
+// macOS takes JetBrains' skiko by the plain name, as JetBrains' own Compose for it does. Ours is skiko-macosarm64.
+composekmp.PlainModules.apply(project, "org.jetbrains.skiko:skiko:${libs.versions.skiko.get()}", mapOf("org.jetbrains.skiko:skiko" to ":skiko"), own = setOf("linux_x64", "mingw_x64"))
 
 configure<PublishingExtension> {
     publications.withType<MavenPublication>().configureEach {

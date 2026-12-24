@@ -1,11 +1,21 @@
 package composekmp
 
+import org.gradle.api.DefaultTask
 import org.gradle.api.Project
 import org.gradle.api.Task
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.provider.ListProperty
+import org.gradle.api.provider.Property
+import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.TaskAction
+import org.gradle.process.ExecOperations
 import org.jetbrains.kotlin.gradle.dsl.KotlinMultiplatformExtension
+import org.jetbrains.kotlin.gradle.plugin.getKotlinPluginVersion
 import org.jetbrains.kotlin.gradle.plugin.mpp.KotlinNativeTarget
 import org.jetbrains.kotlin.gradle.tasks.CInteropProcess
 import org.jetbrains.kotlin.gradle.tasks.KotlinNativeLink
+import org.jetbrains.kotlin.konan.target.HostManager
 import org.jetbrains.kotlin.konan.target.KonanTarget
 import java.io.File
 import java.io.RandomAccessFile
@@ -13,6 +23,7 @@ import java.net.URI
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
+import javax.inject.Inject
 
 /**
  * The Linux desktop's libraries for Kotlin/Native's linuxX64 (X11, XCB, GLX, fontconfig, GLib's GIO), which its own
@@ -60,7 +71,11 @@ object LinuxLibraries {
 
     /** Where the set is unpacked: beside Kotlin/Native's sysroot, in its data directory. */
     val home: File
-        get() = File(System.getenv("KONAN_DATA_DIR") ?: File(System.getProperty("user.home"), ".konan").path, "dependencies/compose-kmp-linux-x64-libraries-$SET")
+        get() = File(konanData, "dependencies/compose-kmp-linux-x64-libraries-$SET")
+
+    /** Kotlin/Native's data directory: its compilers, and what they depend on. */
+    private val konanData: File
+        get() = File(System.getenv("KONAN_DATA_DIR") ?: File(System.getProperty("user.home"), ".konan").path)
 
     /** The directories the bindings' headers are found in, ahead of the sysroot's. */
     val includes: List<File>
@@ -94,6 +109,57 @@ object LinuxLibraries {
                     linkerOpts(libraries.flatMap { listOf("-L${it.path}", "-rpath-link", it.path) })
                 }
             }
+    }
+
+    /**
+     * Puts [LinuxCalls] of the libraries [names] (libX11.so.6) into the library [target] makes, so that programs link
+     * wherever they are built, without these libraries and without options of their own.
+     */
+    fun carry(project: Project, target: KotlinNativeTarget, names: List<String>) {
+        val directory = project.layout.buildDirectory.dir("linux-calls")
+        val archives = names.map { name -> directory.map { it.file("${name.substringBefore(".so")}-calls.a") } }
+        val calls = project.tasks.register("linuxCalls", CompileLinuxCalls::class.java) {
+            description = "Compiles the calls ${project.name} makes into the Linux desktop's libraries."
+            dependsOn(TASK, "downloadKotlinNativeDistribution")
+            libraries.set(names)
+            set.set(SET)
+            kotlin.set(project.getKotlinPluginVersion())
+            into.set(directory)
+        }
+        target.compilations.getByName("main").compileTaskProvider.configure {
+            inputs.files(calls)
+            compilerOptions.freeCompilerArgs.addAll(archives.flatMap { listOf("-include-binary", it.get().asFile.path) })
+        }
+    }
+
+    /** Compiles [LinuxCalls] of each library to an archive (libX11-calls.a), with Kotlin/Native's own C compiler. */
+    abstract class CompileLinuxCalls @Inject constructor(private val exec: ExecOperations) : DefaultTask() {
+        @get:Input abstract val libraries: ListProperty<String>
+        @get:Input abstract val set: Property<String>
+        @get:Input abstract val kotlin: Property<String>
+        @get:OutputDirectory abstract val into: DirectoryProperty
+
+        @TaskAction
+        fun compile() {
+            val directory = into.get().asFile.apply { deleteRecursively(); mkdirs() }
+            for (name in libraries.get()) {
+                val library = LinuxLibraries.libraries.map { File(it, name) }.firstOrNull(File::exists) ?: error("No $name in $home")
+                val base = File(directory, "${name.substringBefore(".so")}-calls").path
+                val source = File(temporaryDir, "$name.c").apply { writeText(LinuxCalls.source(library)) }
+                val compiled = File(temporaryDir, "$name.o")
+                konan("clang", "clang", "linux_x64", "-O2", "-c", source.path, "-o", compiled.path)
+                konan("llvm", "llvm-ar", "rcs", "$base.a", compiled.path)
+            }
+        }
+
+        private fun konan(vararg arguments: String) {
+            val windows = HostManager.hostIsMingw
+            val home = File(konanData, "kotlin-native-prebuilt-${HostManager.platformName()}-${kotlin.get()}")
+            exec.exec {
+                environment("JAVA_HOME", System.getProperty("java.home"))
+                commandLine(listOf(File(home, if (windows) "bin/run_konan.bat" else "bin/run_konan").path) + arguments)
+            }
+        }
     }
 
     /**

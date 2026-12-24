@@ -22,10 +22,10 @@ on:
         type: string
         default: '10'
       skiko_revision:
-        description: 'Skiko revision suffix (used in release mode, default 1)'
+        description: 'Skiko revision suffix (used in release mode, default 4)'
         required: false
         type: string
-        default: '1'
+        default: '4'
 
 concurrency:
   group: compose-kmp-${{ github.ref }}
@@ -83,7 +83,7 @@ jobs:
         if: github.event_name == 'pull_request'
         run: |
           chmod +x gradlew
-          ./gradlew :skiko:linuxX64Test :ui:linuxX64Test publishLinuxX64PublicationToMavenLocal publishMingwX64PublicationToMavenLocal publishMacosArm64PublicationToMavenLocal "-Pditto.skia.windows=$PWD/build/skia-windows"
+          ./gradlew :skiko:linuxX64Test :ui:linuxX64Test publishKotlinMultiplatformPublicationToMavenLocal publishLinuxX64PublicationToMavenLocal publishMingwX64PublicationToMavenLocal publishMacosArm64PublicationToMavenLocal "-Pditto.skia.windows=$PWD/build/skia-windows"
 
       - name: Publish to repo.isycat.com
         if: github.event_name != 'pull_request'
@@ -107,7 +107,7 @@ jobs:
 
           if [ "$REF_TYPE" = "tag" ] || { [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_MODE" = "release" ]; }; then
             CREV="${INPUT_COMPOSE_REV:-10}"
-            SREV="${INPUT_SKIKO_REV:-1}"
+            SREV="${INPUT_SKIKO_REV:-4}"
             if [ "$REF_TYPE" = "tag" ]; then
               # Tag format: release-1.13.0-11 -> use tag version directly
               PUB_VER="${REF_NAME#release-}"
@@ -124,6 +124,7 @@ jobs:
           echo "Publishing com.isycat.compose:* at ${PUB_VER} and skiko at ${SKIKO_PUB_VER}"
           chmod +x gradlew
           ./gradlew \
+            publishKotlinMultiplatformPublicationToIsycatRepository \
             publishLinuxX64PublicationToIsycatRepository \
             publishMingwX64PublicationToIsycatRepository \
             publishMacosArm64PublicationToIsycatRepository \
