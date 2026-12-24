@@ -473,6 +473,8 @@ internal class Win32SystemWindow(
 
     /** The window's OpenGL is set up: where the CPU drew its frames until now, it draws again, through OpenGL. */
     fun openGlSetUp() {
+        // Told from inside the setup's work, just before it ends: waited for, as [openGlReady] is what the next frame reads.
+        context()
         if (drewByCpu) owner.exposed()
     }
 
