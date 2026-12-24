@@ -13,8 +13,8 @@ jobs:
       - shell: bash
         run: |
           gcc -O1 -static -o gl.exe trial/gl.c -lopengl32 -lgdi32 -ldwmapi -luser32
-          echo "RESULT ${{ matrix.os }} without Mesa"; timeout 60 ./gl.exe many | sed 's/^/RESULT /'
+          echo "RESULT ${{ matrix.os }} without Mesa"; ./trial/many.sh
       - shell: bash
-        run: .github/trial/windows-opengl.sh
+        run: .github/trial/windows-opengl.sh >/dev/null
       - shell: bash
-        run: echo "RESULT ${{ matrix.os }} with Mesa"; timeout 60 ./gl.exe many | sed 's/^/RESULT /'
+        run: echo "RESULT ${{ matrix.os }} with Mesa"; ./trial/many.sh
