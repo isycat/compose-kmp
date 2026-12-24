@@ -1,4 +1,6 @@
-// Skiko's Kotlin bindings for Windows native (mingwX64), linking against skiko-windows-x64.dll built by skia-windows/.
+// Skiko's Kotlin bindings for the native desktops, from upstream's sources with the files of src/ in the place of its own:
+// Windows (mingwX64) links against skiko-windows-x64.dll built by skia-windows/; Linux and macOS carry the Skia
+// archives of JetBrains' own library of the same version, unchanged.
 import org.jetbrains.kotlin.gradle.dsl.KotlinMultiplatformExtension
 
 apply(plugin = "org.jetbrains.kotlin.multiplatform")
@@ -14,7 +16,64 @@ val sources = rootProject.layout.buildDirectory.dir("skiko-sources")
 
 fun upstream(set: String) = files(sources.map { it.dir("skiko/src/$set/kotlin") }).builtBy(skikoSources)
 
+/** One file of JetBrains' library for [target], of skiko's version: [artifact] is its classifier and type. */
+fun published(target: String, name: String, artifact: String): Configuration {
+    val files = configurations.create("${target}Published$name") {
+        isCanBeConsumed = false
+        isTransitive = false
+        attributes.attribute(Usage.USAGE_ATTRIBUTE, objects.named("kotlin-api"))
+    }
+    dependencies.add(files.name, "org.jetbrains.skiko:skiko-${target.lowercase()}:${libs.versions.skiko.get()}$artifact")
+    return files
+}
+
+/** JetBrains' library for [target], unpacked: a directory of the Skia archives it carries. */
+fun skiaArchives(target: String): TaskProvider<Sync> {
+    val published = published(target, "Skiko", "@klib")
+    return tasks.register<Sync>("${target}SkiaArchives") {
+        description = "Unpacks the Skia archives of JetBrains' skiko for $target."
+        from(published.elements.map { it.map { klib -> zipTree(klib) } }) {
+            include("default/targets/*/included/*.a")
+            eachFile { path = name }
+        }
+        includeEmptyDirs = false
+        into(layout.buildDirectory.dir("skia-archives/$target"))
+    }
+}
+
+/** `Version.kt` of JetBrains' library for [target], which their build writes and their repository does not hold. */
+fun publishedVersion(target: String): TaskProvider<Sync> {
+    val published = published(target, "SkikoSources", ":sources@jar")
+    return tasks.register<Sync>("${target}SkikoVersion") {
+        description = "Takes skiko's Version.kt from JetBrains' sources for $target."
+        from(published.elements.map { it.map { jar -> zipTree(jar) } }) {
+            include("**/org/jetbrains/skiko/Version.kt")
+            eachFile { path = name }
+        }
+        includeEmptyDirs = false
+        into(layout.buildDirectory.dir("skiko-version/$target"))
+    }
+}
+
+composekmp.LinuxLibraries.apply(project)
+
 configure<KotlinMultiplatformExtension> {
+    for (target in listOf(linuxX64(), macosArm64())) target.compilations.getByName("main") {
+        val archives = skiaArchives(target.name)
+        compileTaskProvider.configure {
+            inputs.files(archives)
+            // The name JetBrains' library has: libraries built against that one ask for theirs by it.
+            compilerOptions.moduleName.set("org.jetbrains.skiko:skiko")
+            compilerOptions.freeCompilerArgs.addAll(archives.map { task ->
+                task.destinationDir.listFiles().orEmpty().sorted().flatMap { listOf("-include-binary", it.path) }
+            })
+        }
+        defaultSourceSet.kotlin.srcDir(publishedVersion(target.name))
+    }
+    // JetBrains' cinterop library names the frameworks Skia needs; a program takes it from JetBrains, beside this library.
+    val frameworks = published("macosArm64", "SkikoCinterop", ":cinterop-skiko@klib")
+    macosArm64 { compilations.configureEach { compileDependencyFiles += frameworks } }
+    linuxX64 { binaries.all { linkerOpts("-lfontconfig") } }
     mingwX64 {
         if (skiaWindows != null) {
             compilations.getByName("main").compileTaskProvider.configure {
@@ -26,12 +85,23 @@ configure<KotlinMultiplatformExtension> {
     }
     sourceSets {
         val nativeJsMain = create("nativeJsMain") { dependsOn(getByName("commonMain")); kotlin.srcDir(upstream("nativeJsMain")) }
+        // A file under src/ takes the place of upstream's of the same path.
+        val own = file("src/nativeJsMain/kotlin")
+        nativeJsMain.kotlin.exclude { !it.isDirectory && !it.file.startsWith(own) && own.resolve(it.path).isFile }
         val nativeMain = create("skikoNativeMain") {
             dependsOn(nativeJsMain)
             kotlin.srcDir(upstream("nativeMain"))
             kotlin.exclude("**/skiko/Resources.native.kt")
         }
         getByName("mingwX64Main").dependsOn(nativeMain)
+        val posixMain = create("posixMain") {
+            dependsOn(nativeMain)
+            kotlin.srcDir(upstream("nativeMain"))
+            kotlin.include("**/skiko/Resources.native.kt")
+        }
+        getByName("linuxX64Main") { dependsOn(posixMain); kotlin.srcDir(upstream("linuxMain")) }
+        getByName("macosArm64Main") { dependsOn(posixMain); kotlin.srcDir(upstream("darwinMain")); kotlin.srcDir(upstream("macosMain")) }
+        getByName("commonTest").dependencies { implementation(kotlin("test")) }
         getByName("commonMain") {
             kotlin.srcDir(upstream("commonMain"))
             dependencies { implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.9.0") }

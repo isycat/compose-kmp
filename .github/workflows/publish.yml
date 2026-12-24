@@ -83,7 +83,7 @@ jobs:
         if: github.event_name == 'pull_request'
         run: |
           chmod +x gradlew
-          ./gradlew :ui:linuxX64Test publishLinuxX64PublicationToMavenLocal publishMingwX64PublicationToMavenLocal "-Pditto.skia.windows=$PWD/build/skia-windows"
+          ./gradlew :skiko:linuxX64Test :ui:linuxX64Test publishLinuxX64PublicationToMavenLocal publishMingwX64PublicationToMavenLocal publishMacosArm64PublicationToMavenLocal "-Pditto.skia.windows=$PWD/build/skia-windows"
 
       - name: Publish to repo.isycat.com
         if: github.event_name != 'pull_request'
@@ -121,11 +121,12 @@ jobs:
             SKIKO_PUB_VER="${SKIKO_VER}-SNAPSHOT"
           fi
 
-          echo "Publishing com.isycat.compose:* at ${PUB_VER} and skiko-mingwx64 at ${SKIKO_PUB_VER}"
+          echo "Publishing com.isycat.compose:* at ${PUB_VER} and skiko at ${SKIKO_PUB_VER}"
           chmod +x gradlew
           ./gradlew \
             publishLinuxX64PublicationToIsycatRepository \
             publishMingwX64PublicationToIsycatRepository \
+            publishMacosArm64PublicationToIsycatRepository \
             "-PpublishVersion=${PUB_VER}" \
             "-PskikoPublishVersion=${SKIKO_PUB_VER}" \
             "-Pditto.skia.windows=$PWD/build/skia-windows"

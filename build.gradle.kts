@@ -48,7 +48,7 @@ tasks.register<GitSources>("skikoSources") {
     description = "Fetches Skiko's Kotlin sources."
     repository = "https://github.com/JetBrains/skiko.git"
     release = "v${libs.versions.skiko.get()}"
-    paths = listOf("skiko/src/commonMain/kotlin", "skiko/src/nativeJsMain/kotlin", "skiko/src/nativeMain/kotlin")
+    paths = listOf("common", "nativeJs", "native", "linux", "darwin", "macos").map { "skiko/src/${it}Main/kotlin" }
     target = layout.buildDirectory.dir("skiko-sources")
 }
 
@@ -166,10 +166,11 @@ subprojects {
     configurations.configureEach {
         resolutionStrategy.dependencySubstitution {
             for (other in modules.keys) substitute(module(jetbrainsModule(other))).using(project(":$other"))
-            substitute(module("com.isycat.compose:skiko-mingwx64")).using(project(":skiko"))
+            for (target in listOf("linuxx64", "mingwx64")) substitute(module("com.isycat.compose:skiko-$target")).using(project(":skiko"))
         }
     }
     dependencies.components.withModule("org.jetbrains.skiko:skiko", SkikoForWindows::class.java)
+    dependencies.components.withModule("org.jetbrains.skiko:skiko-linuxx64", SkikoForLinux::class.java)
     apply(plugin = "org.jetbrains.kotlin.multiplatform")
     apply(plugin = "org.jetbrains.kotlin.plugin.compose")
     apply(plugin = "maven-publish")
@@ -293,6 +294,19 @@ abstract class SkikoForWindows : ComponentMetadataRule {
                 attribute(Attribute.of("org.jetbrains.kotlin.native.target", String::class.java), "mingw_x64")
             }
             withDependencies { add("com.isycat.compose:skiko-mingwx64:$version") }
+        }
+    }
+}
+
+/** Our build of skiko in the place of the library JetBrains publishes for Linux. */
+@CacheableRule
+abstract class SkikoForLinux : ComponentMetadataRule {
+    override fun execute(context: ComponentMetadataContext) {
+        val version = context.details.id.version
+        context.details.withVariant("linuxX64ApiElements-published") {
+            // Gradle keeps a variant's files where a rule removes them and adds none: the pom, which no compiler reads, is one.
+            withFiles { removeAllFiles(); addFile("skiko-linuxx64-$version.pom") }
+            withDependencies { add("com.isycat.compose:skiko-linuxx64:$version") }
         }
     }
 }
