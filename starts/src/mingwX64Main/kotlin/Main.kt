@@ -18,7 +18,7 @@ fun main(arguments: Array<String>) {
         Window("Starts", DpSize(900.dp, 650.dp)) {
             var time by remember { mutableStateOf(0) }
             LaunchedEffect(Unit) {
-                delay(if (count == 1) 900 else 300)
+                delay(500)
                 time = 1
                 delay(60)
                 if (last) byOpenGl++
