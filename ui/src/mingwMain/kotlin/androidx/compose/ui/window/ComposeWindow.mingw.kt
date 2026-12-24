@@ -277,17 +277,22 @@ private fun iconOf(icon: Painter, side: Int): HICON? = memScoped {
 }
 
 /**
- * [hwnd]'s OpenGL, set up on a thread of its own: its pixel format, its context, and the driver's work as the context is
- * first made current. That is most of the time a window takes to open, the driver loading and checking its libraries,
- * and the window meanwhile shows frames the CPU draws. Once it is set up, the main thread hears of it
+ * [hwnd]'s OpenGL, set up on a thread of its own: its pixel format chosen, its context made, and the driver's work as the
+ * context is first made current. That is most of the time a window takes to open, the driver loading and checking its
+ * libraries, and the window meanwhile shows frames the CPU draws. Once it is set up, the main thread hears of it
  * ([Win32SystemWindow.openGlSetUp]); [context] waits for it.
+ *
+ * The thread does it all on a window of its own that is never shown, and [hwnd] is given its format by the main thread.
+ * Windows, whatever the graphics driver, refuses OpenGL's calls for a window now and then (ChoosePixelFormat with
+ * ERROR_NOT_SUPPORTED), or never comes back from them, where another thread shows, moves or cloaks that window meanwhile,
+ * and the main thread does just that as a window opens.
  */
-private class OpenGlSetup(hwnd: HWND, dc: HDC) {
-    private class Made(val context: Long, val error: String?)
+private class OpenGlSetup(hwnd: HWND, private val dc: HDC) {
+    private class Made(val context: Long, val format: Int, val error: String?)
 
     private val worker = Worker.start(name = "OpenGL setup")
-    private val made = worker.execute(TransferMode.SAFE, { hwnd.rawValue.toLong() to dc.rawValue.toLong() }) { (window, address) ->
-        val made = setUp(address.toCPointer<HDC__>()!!)
+    private val made = worker.execute(TransferMode.SAFE, { hwnd.rawValue.toLong() }) { window ->
+        val made = setUp()
         DesktopNativeMainThread.dispatcher.dispatch(EmptyCoroutineContext, Runnable { Win32.windows[window]?.openGlSetUp() })
         made
     }
@@ -295,35 +300,56 @@ private class OpenGlSetup(hwnd: HWND, dc: HDC) {
     /** Whether the context is made. */
     val ready: Boolean get() = made.state == FutureState.COMPUTED
 
-    fun context(): HGLRC {
+    /** The context, once: the window has its pixel format from here on. On the main thread, which alone changes the window. */
+    fun context(): HGLRC = memScoped {
         val made = made.result
         worker.requestTermination()
-        return made.context.toCPointer() ?: error(made.error!!)
+        val context = made.context.toCPointer<HGLRC__>() ?: error(made.error!!)
+        if (SetPixelFormat(dc, made.format, descriptor().ptr) == 0) error("The window took no OpenGL pixel format: ${GetLastError()}")
+        context
     }
 
     private companion object {
-        fun setUp(dc: HDC): Made {
-            memScoped {
-                val format = alloc<PIXELFORMATDESCRIPTOR>()
-                format.nSize = sizeOf<PIXELFORMATDESCRIPTOR>().convert()
-                format.nVersion = 1u
-                format.dwFlags = (PFD_DRAW_TO_WINDOW or PFD_SUPPORT_OPENGL or PFD_DOUBLEBUFFER).convert()
-                format.iPixelType = PFD_TYPE_RGBA.convert()
-                format.cColorBits = 32u
-                format.cAlphaBits = 8u
-                format.cDepthBits = 24u
-                format.cStencilBits = 8u
-                format.iLayerType = PFD_MAIN_PLANE.convert()
-                val chosen = ChoosePixelFormat(dc, format.ptr)
-                if (chosen == 0 || SetPixelFormat(dc, chosen, format.ptr) == 0) {
-                    return Made(0, "The window's device offers no OpenGL pixel format with 8-bit colour and stencil: ${GetLastError()}")
+        fun setUp(): Made {
+            // The system's own class, whose windows need no messages handled: this thread handles none.
+            val hidden = CreateWindowExW(0u, "STATIC", "", WS_POPUP, 0, 0, 1, 1, null, null, Win32.instance, null)
+                ?: return failed("No window to set up OpenGL on")
+            try {
+                val dc = GetDC(hidden) ?: return failed("No device context to set up OpenGL on")
+                try {
+                    return setUp(dc)
+                } finally {
+                    ReleaseDC(hidden, dc)
                 }
+            } finally {
+                DestroyWindow(hidden)
             }
-            val gl = wglCreateContext(dc) ?: return Made(0, "No OpenGL context for the window: ${GetLastError()}")
+        }
+
+        private fun setUp(dc: HDC): Made = memScoped {
+            val descriptor = descriptor()
+            val format = ChoosePixelFormat(dc, descriptor.ptr)
+            if (format == 0) return failed("The system offers no OpenGL pixel format with 8-bit colour and stencil")
+            if (SetPixelFormat(dc, format, descriptor.ptr) == 0) return failed("No OpenGL pixel format set")
+            val gl = wglCreateContext(dc) ?: return failed("No OpenGL context for the window")
             // The driver readies the context as it is first made current; the main thread then takes it over.
             wglMakeCurrent(dc, gl)
             wglMakeCurrent(null, null)
-            return Made(gl.rawValue.toLong(), null)
+            Made(gl.rawValue.toLong(), format, null)
+        }
+
+        private fun failed(what: String) = Made(0, 0, "$what: ${GetLastError()}")
+
+        private fun MemScope.descriptor() = alloc<PIXELFORMATDESCRIPTOR>().apply {
+            nSize = sizeOf<PIXELFORMATDESCRIPTOR>().convert()
+            nVersion = 1u
+            dwFlags = (PFD_DRAW_TO_WINDOW or PFD_SUPPORT_OPENGL or PFD_DOUBLEBUFFER).convert()
+            iPixelType = PFD_TYPE_RGBA.convert()
+            cColorBits = 32u
+            cAlphaBits = 8u
+            cDepthBits = 24u
+            cStencilBits = 8u
+            iLayerType = PFD_MAIN_PLANE.convert()
         }
     }
 }
@@ -450,12 +476,14 @@ internal class Win32SystemWindow(
 
     /** The window's OpenGL is set up: where the CPU drew its frames until now, it draws again, through OpenGL. */
     fun openGlSetUp() {
+        // Told from inside the setup's work, just before it ends: waited for, as [openGlReady] is what the next frame reads.
+        context()
         if (drewByCpu) owner.exposed()
     }
 
     /**
-     * [pixels] painted on the window with GDI, through a DC of its own: the window's is OpenGL's, which another thread
-     * may be setting up. Where the window is still cloaked, it is then shown.
+     * [pixels] painted on the window with GDI, through a DC of its own: the window's is OpenGL's. Where the window
+     * is still cloaked, it is then shown.
      */
     override fun showPixels(pixels: ByteArray, width: Int, height: Int) {
         val screen = GetDCEx(hwnd, null, DCX_CACHE.toUInt()) ?: error("GetDCEx failed: ${GetLastError()}")
