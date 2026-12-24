@@ -4,17 +4,34 @@ on:
     branches: [ 'rbt/project-thread-epe906-trial' ]
 permissions: { contents: read }
 jobs:
-  trial:
-    strategy: { fail-fast: false, matrix: { machine: [ 1, 2, 3 ], os: [ windows-2025, windows-2022 ] } }
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 8
+  build:
+    strategy: { matrix: { which: [ old, new ] } }
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - shell: bash
-        run: |
-          gcc -O1 -static -o gl.exe trial/gl.c -lopengl32 -lgdi32 -ldwmapi -luser32
-          echo "RESULT ${{ matrix.os }} without Mesa"; ./trial/many.sh
+        with: { fetch-depth: 0 }
+      - if: matrix.which == 'old'
+        run: git checkout caf0b6dfa4d949692d86304f4c006a96bab2c6a4 -- ui
+      - uses: actions/setup-java@v4
+        with: { java-version: '21', distribution: temurin }
+      - uses: gradle/actions/setup-gradle@v4
+      - uses: actions/cache@v4
+        with: { path: ~/.konan, key: "konan-trial" }
+      - run: ./gradlew :starts:linkReleaseExecutableMingwX64
+      - run: |
+          curl -sfo r.zip https://repo.isycat.com/com/isycat/compose/skiko-mingwx64/0.156.1-2/skiko-mingwx64-0.156.1-2-runtime.zip
+          unzip -q r.zip -d out; cp starts/build/bin/mingwX64/releaseExecutable/starts.exe out/; ls -la out
+      - uses: actions/upload-artifact@v4
+        with: { name: '${{ matrix.which }}', path: out, retention-days: 1 }
+  starts:
+    needs: build
+    strategy: { fail-fast: false, matrix: { machine: [ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 ] } }
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
       - shell: bash
         run: .github/trial/windows-opengl.sh >/dev/null
       - shell: bash
-        run: echo "RESULT ${{ matrix.os }} with Mesa"; ./trial/many.sh
+        run: ./trial/starts.sh

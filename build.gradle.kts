@@ -166,7 +166,7 @@ subprojects {
     configurations.configureEach {
         resolutionStrategy.dependencySubstitution {
             for (other in modules.keys) substitute(module(jetbrainsModule(other))).using(project(":$other"))
-            substitute(module("com.isycat.compose:skiko-mingwx64")).using(project(":skiko"))
+            substitute(module("com.isycat.compose:skiko-mingwx64")).using(module("com.isycat.compose:skiko-mingwx64:0.156.1-2"))
         }
     }
     dependencies.components.withModule("org.jetbrains.skiko:skiko", SkikoForWindows::class.java)

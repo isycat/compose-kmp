@@ -13,6 +13,10 @@ pluginManagement {
 dependencyResolutionManagement {
     repositories {
         exclusiveContent {
+            forRepository { maven("https://repo.isycat.com") }
+            filter { includeGroup("com.isycat.compose") }
+        }
+        exclusiveContent {
             forRepository { google() }
             filter { includeGroupByRegex("""androidx\..*""") }
         }
@@ -23,7 +27,7 @@ dependencyResolutionManagement {
 
 include(
     ":ui-util", ":ui-geometry", ":ui-unit", ":ui-graphics", ":ui-text", ":ui-skiko", ":ui-backhandler", ":ui",
-    ":animation-core", ":foundation-layout", ":animation", ":foundation", ":skiko",
+    ":animation-core", ":foundation-layout", ":animation", ":foundation", ":skiko", ":starts",
 )
 
 // A module with no files of its own (all upstream Compose sources) has no directory in git: Gradle wants one to build in.
