@@ -38,9 +38,22 @@ static void busily(HWND h,const char*m,int i){UINT k=SWP_NOZORDER|SWP_NOACTIVATE
   if(!strcmp(m,"busymax"))ShowWindow(h,i&1?SW_SHOWMAXIMIZED:SW_SHOWNORMAL);
   if(!strcmp(m,"busydc")){HDC d=GetDC(0);GetDeviceCaps(d,LOGPIXELSX);ReleaseDC(0,d);}
 }
+// A worker asks for a format over and over for 1.5 s, never setting it, while the main thread does one thing over and over.
+static volatile int stop;static HDC asked;
+struct asks{long n,bad,setbad;DWORD err;double longest;long run,maxrun;int describe;};
+static DWORD WINAPI asker(void*a){struct asks*s=a;PIXELFORMATDESCRIPTOR p;double since=0;while(!stop){pfd(&p);SetLastError(0);int c;if(s->describe){PIXELFORMATDESCRIPTOR q;c=DescribePixelFormat(asked,1,sizeof q,&q);}else c=ChoosePixelFormat(asked,&p);DWORD e=GetLastError();s->n++;
+  if(!c){s->bad++;s->err=e;if(!since)since=now();s->run++;if(s->run>s->maxrun)s->maxrun=s->run;}else{if(since){double d=now()-since;if(d>s->longest)s->longest=d;since=0;}s->run=0;}}return 0;}
+static void many(const char*what,int describe,int other){stop=0;HWND h=make();HWND h2=other?make():0;asked=GetDC(other?h2:h);struct asks s={0};s.describe=describe;HANDLE t=CreateThread(0,0,asker,&s,0,0);
+  if(strcmp(what,"showhide")&&strcmp(what,"nothing"))ShowWindow(h,SW_SHOWNORMAL);
+  double b=now();int i=0;for(;now()-b<1500;i++){if(!strcmp(what,"showhide"))ShowWindow(h,i&1?SW_HIDE:SW_SHOWNORMAL);else if(!strcmp(what,"nothing"))Sleep(5);else busily(h,what,i);MSG m;while(PeekMessageW(&m,0,0,0,PM_REMOVE))DispatchMessageW(&m);}
+  stop=1;while(WaitForSingleObject(t,5)){MSG m;while(PeekMessageW(&m,0,0,0,PM_REMOVE))DispatchMessageW(&m);}
+  printf("MANY %-10s %s%s acts %d asks %ld refused %ld error %lu longest %.2f ms, %ld in a row\n",what,describe?"describe":"choose",other?" other window":"",i,s.n,s.bad,s.err,s.longest,s.maxrun);fflush(stdout);DestroyWindow(h);if(h2)DestroyWindow(h2);}
+static void once(const char*w){ // the driver behind it
+  HWND h=make();HDC d=GetDC(h);PIXELFORMATDESCRIPTOR p;pfd(&p);int c=ChoosePixelFormat(d,&p);SetPixelFormat(d,c,&p);HGLRC g=wglCreateContext(d);wglMakeCurrent(d,g);printf("MANY driver %s %s\n",glGetString(GL_VENDOR),glGetString(GL_RENDERER));wglMakeCurrent(0,0);wglDeleteContext(g);DestroyWindow(h);}
 int main(int c,char**v){QueryPerformanceFrequency(&f);QueryPerformanceCounter(&t0);const char*mode=v[1];
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   WNDCLASSEXW k={sizeof k};k.style=CS_OWNDC|CS_HREDRAW|CS_VREDRAW;k.lpfnWndProc=proc;k.hInstance=GetModuleHandleW(0);k.lpszClassName=L"Trial";RegisterClassExW(&k);
+  if(!strcmp(mode,"many")){once("");const char*w[]={"nothing","showhide","busymove","busysize","busyframe","busystyle","busyproc","busycloak","busyflush","busypaint","busymax"};for(int i=0;i<11;i++)many(w[i],0,0);many("showhide",1,0);many("busymove",1,0);many("showhide",0,1);many("busymove",0,1);return 0;}
   int two=!strcmp(mode,"two"),quiet=!strcmp(mode,"quiet"),single=!strcmp(mode,"single"),hidden=!strcmp(mode,"hidden");
   int busy=!strncmp(mode,"busy",4);
   HWND h=make();HDC dc=GetDC(h);HANDLE t[2];int n=0;

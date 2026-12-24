@@ -5,20 +5,16 @@ on:
 permissions: { contents: read }
 jobs:
   trial:
-    strategy: { fail-fast: false, matrix: { machine: [ 1, 2, 3, 4, 5, 6, 7, 8 ] } }
-    runs-on: windows-latest
+    strategy: { fail-fast: false, matrix: { machine: [ 1, 2, 3 ], os: [ windows-2025, windows-2022 ] } }
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
       - shell: bash
+        run: |
+          gcc -O1 -static -o gl.exe trial/gl.c -lopengl32 -lgdi32 -ldwmapi -luser32
+          echo "RESULT ${{ matrix.os }} without Mesa"; timeout 60 ./gl.exe many | sed 's/^/RESULT /'
+      - shell: bash
         run: .github/trial/windows-opengl.sh
       - shell: bash
-        run: |
-          which gcc || { /c/msys64/usr/bin/pacman.exe -S --noconfirm --needed mingw-w64-ucrt-x86_64-gcc; export PATH=/c/msys64/ucrt64/bin:$PATH; }
-          gcc -O1 -static -o gl.exe trial/gl.c -lopengl32 -lgdi32 -ldwmapi -luser32
-          declare -A bad
-          for i in $(seq 1 25); do for m in app hidden two busymove busysize busyframe busystyle busyproc busycloak busyflush busypaint busymax busydc; do
-            rc=0; timeout 20 ./gl.exe $m > out.txt || rc=$?
-            if [ $rc != 0 ]; then bad[$m]=$(( ${bad[$m]:-0} + 1 )); echo "RESULT $m $i rc $rc"; sed 's/^/RESULT /' out.txt; fi
-          done; done
-          for m in app hidden two busymove busysize busyframe busystyle busyproc busycloak busyflush busypaint busymax busydc; do echo "TOTAL $m ${bad[$m]:-0} of 25"; done
+        run: echo "RESULT ${{ matrix.os }} with Mesa"; timeout 60 ./gl.exe many | sed 's/^/RESULT /'
