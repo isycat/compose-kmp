@@ -33,7 +33,10 @@ internal class LayoutWrites(recomposer: Recomposer) {
         })
     }
 
-    /** Runs [layOut]; whether it wrote what a composition reads. */
+    /**
+     * Runs [layOut]; whether a composition is out of date after it: what it read was written, or the recomposer has marked it
+     * already, which forgets what it read.
+     */
     fun readAfter(layOut: () -> Unit): Boolean {
         // What the frame's effects wrote before is not layout's.
         Snapshot.sendApplyNotifications()
@@ -45,6 +48,7 @@ internal class LayoutWrites(recomposer: Recomposer) {
         } finally {
             watch.dispose()
         }
-        return written.load().any { changed -> compositions.any { it.observesAnyOf(changed) } }
+        val changed = written.load()
+        return compositions.any { composition -> composition.hasInvalidations || changed.any(composition::observesAnyOf) }
     }
 }
