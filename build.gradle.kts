@@ -89,6 +89,7 @@ val modules = mapOf(
     "ui-skiko" to Module(
         "compose/ui/ui-skiko", api = listOf(":ui-graphics", ":ui-text", skiko),
         implementation = listOf(runtime, ":ui-util", atomicfu),
+        replaced = mapOf("nativeMain" to listOf("androidx/compose/ui/text/platform/NativeFont.native.kt")),
     ),
     "ui-backhandler" to Module(
         "compose/ui/ui-backhandler", api = listOf(runtime, ":ui-util"),
