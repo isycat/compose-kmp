@@ -2,6 +2,7 @@
 
 package androidx.compose.ui.window
 
+import androidx.compose.runtime.Recomposer
 import androidx.compose.ui.InternalComposeUiApi
 import androidx.compose.ui.platform.FrameRecomposer
 import androidx.compose.ui.scene.ComposeScene
@@ -16,6 +17,9 @@ internal class SceneFrames(private val schedule: () -> Unit) {
 
     /** Whether the window's picture is out of date: at first, as there is none. */
     private var stale = true
+
+    /** What tells whether laying out calls for composing again; made with the first frame's recomposer. */
+    private var writes: LayoutWrites? = null
 
     /** The scene wants to lay out or draw (its invalidateLayout and invalidateDraw); within a frame, that frame does. */
     fun invalidated() {
@@ -38,7 +42,14 @@ internal class SceneFrames(private val schedule: () -> Unit) {
             recomposer.performFrame(nanoTime)
             draws = stale || scene.hasInvalidations()
             if (draws) {
-                scene.measureAndLayout()
+                // State that layout wrote and a composition reads (a popup shows once its anchor is placed) is composed and
+                // laid out again before the window draws, so what it changes shows in this frame and not the next. Once: an
+                // animation running costs one turn a frame, unless a composition reads where it laid something out.
+                val writes = writes ?: LayoutWrites(recomposer.compositionContext as Recomposer).also { writes = it }
+                if (writes.readAfter { scene.measureAndLayout() }) {
+                    recomposer.performFrame(nanoTime)
+                    scene.measureAndLayout()
+                }
                 stale = false
                 draw()
             }

@@ -11,9 +11,14 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.InternalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asComposeCanvas
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.FrameRecomposer
 import androidx.compose.ui.platform.PlatformContext
 import androidx.compose.ui.platform.registerSkikoComposeImplementation
@@ -84,6 +89,41 @@ class SceneFramesTest {
         assertTrue(wanted)
         assertTrue(frame())
         assertFalse(frame())
+    }
+
+    @Test
+    fun whatLayoutWritesShowsInItsFrameAsAnAnimationStarts() {
+        var side by mutableStateOf(10)
+        var placed by mutableStateOf(0)
+        val drawn = ArrayList<Pair<Int, Int>>()
+        window({
+            // Set going by the change itself, as a button's fading by the press that opens its menu.
+            LaunchedEffect(side) { repeat(3) { withFrameNanos { } } }
+            val composed = placed
+            Layout(Modifier.onSizeChanged { placed = it.width }.drawBehind { drawn += size.width.toInt() to composed }) { _, _ -> layout(side, 10) {} }
+        }) {
+            settle()
+            side = 20
+            assertTrue(frame())
+            assertEquals(20 to 20, drawn.last(), "drawn with the size of the frame before (laid out, composed)")
+        }
+    }
+
+    @Test
+    fun anAnimationThatLaysOutTakesOneTurnAFrame() {
+        var ran = 0
+        var at by mutableStateOf(0)
+        // Written by layout every frame, read as it draws only.
+        var stands by mutableStateOf(0f)
+        window({
+            LaunchedEffect(Unit) { while (true) withFrameNanos { at++; ran++ } }
+            Layout(Modifier.layout { it, constraints -> it.measure(constraints).run { layout(width, height) { place(at, 0) } } }.onGloballyPositioned { stands = it.positionInRoot().x }.drawBehind { drawRect(Color.Red, Offset(stands, 0f)) }) { _, _ -> layout(10, 10) {} }
+        }) {
+            settle()
+            val before = ran
+            repeat(5) { assertTrue(frame()) }
+            assertEquals(before + 5, ran)
+        }
     }
 
     private class Shown(private val scene: androidx.compose.ui.scene.ComposeScene, private val recomposer: FrameRecomposer, val frames: SceneFrames, private val bitmap: Bitmap) {
