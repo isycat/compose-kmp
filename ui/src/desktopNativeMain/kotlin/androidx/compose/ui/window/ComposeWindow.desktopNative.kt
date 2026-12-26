@@ -44,7 +44,15 @@ import androidx.compose.ui.unit.toSize
 import androidx.compose.ui.util.DesktopNativeMainThread
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.enableSavedStateHandles
+import kotlin.coroutines.EmptyCoroutineContext
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.Runnable
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.jetbrains.skia.BackendRenderTarget
 import org.jetbrains.skia.Bitmap
 import org.jetbrains.skia.ColorSpace
@@ -143,6 +151,44 @@ var windowPrefetch: ((NativeWindow) -> PlatformPrefetchScheduler)? = null
  */
 var windowsAppId: String? = null
 
+/**
+ * Work of the program's own that the windows' first OpenGL frame waits for, where the CPU can draw a window's frames until
+ * then (Windows): what has to reach the graphics driver before the windows' first OpenGL programs do. The windows open as
+ * early as without it, and draw through OpenGL once it has ended, however it ended: done, failed or cancelled. Work that
+ * goes on for longer than 10 seconds is waited for no more. A window that has drawn through OpenGL goes on doing so.
+ *
+ * Set on the main thread, before the first window opens; null waits for nothing. An X11 window draws every frame through
+ * OpenGL, so nothing there reads it.
+ */
+var windowsOpenGlAfter: Job?
+    get() = openGlWait?.work
+    set(value) { openGlWait = value?.let(::OpenGlWait) }
+
+private var openGlWait: OpenGlWait? = null
+
+/** Whether the windows' OpenGL still waits for the program's work ([windowsOpenGlAfter]). On the main thread. */
+internal val openGlWaits: Boolean get() = openGlWait?.over == false
+
+/** Waits for [work] beside the main thread, which then has the windows draw through OpenGL. */
+private class OpenGlWait(val work: Job) {
+    private var waited = false
+
+    val over: Boolean get() = waited || work.isCompleted
+
+    init {
+        if (!work.isCompleted) CoroutineScope(Dispatchers.Default).launch {
+            withTimeoutOrNull(LONGEST_OPEN_GL_WAIT) { work.join() }
+            DesktopNativeMainThread.dispatcher.dispatch(EmptyCoroutineContext, Runnable {
+                waited = true
+                for (window in nativeWindows.toList()) window.openGlAllowed()
+            })
+        }
+    }
+}
+
+/** Work that hangs must not leave the windows to the CPU for good. */
+private val LONGEST_OPEN_GL_WAIT = 10.seconds
+
 /** Runs the frame of each window that wants one; whether one drew. A frame in which nothing changed draws nothing. */
 fun renderWindows(): Boolean {
     var drew = false
@@ -226,9 +272,10 @@ internal interface SystemWindow {
     fun show(drawFirst: () -> Unit)
 
     /**
-     * Whether the window's OpenGL is set up. A system may set it up on a thread of its own as the window opens (Win32,
-     * where the driver takes most of the time a window takes to open); until then the window's frames are drawn by the
-     * CPU and shown with [showPixels], and once it is, the window is told to draw again ([ComposeNativeWindow.exposed]).
+     * Whether the window's OpenGL is set up and may draw. A system may set it up on a thread of its own as the window
+     * opens (Win32, where the driver takes most of the time a window takes to open), and there the program's own work may
+     * hold it back too ([openGlWaits]); until then the window's frames are drawn by the CPU and shown with [showPixels],
+     * and then the window is told to draw again ([ComposeNativeWindow.exposed], [ComposeNativeWindow.openGlAllowed]).
      */
     val openGlReady: Boolean
 
@@ -430,6 +477,11 @@ internal class ComposeNativeWindow(
     /** The window's content was lost: it draws again. */
     fun exposed() {
         frames.lost()
+    }
+
+    /** What its OpenGL waited for has ended ([windowsOpenGlAfter]): it draws again through OpenGL, or as that is set up. */
+    fun openGlAllowed() {
+        if (context == null && system.openGlReady) frames.lost()
     }
 
     /** The window is now [w] by [h] device pixels. */

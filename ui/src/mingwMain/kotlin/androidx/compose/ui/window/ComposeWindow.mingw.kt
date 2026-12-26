@@ -472,13 +472,16 @@ internal class Win32SystemWindow(
         SetCursor(cursor)
     }
 
-    override val openGlReady: Boolean get() = gl != null || openGl.ready
+    override val openGlReady: Boolean get() = !openGlWaits && (gl != null || openGl.ready)
 
-    /** The window's OpenGL is set up: where the CPU drew its frames until now, it draws again, through OpenGL. */
+    /**
+     * The window's OpenGL is set up: where the CPU drew its frames until now, it draws again, through OpenGL, unless that
+     * still waits for the program's work ([ComposeNativeWindow.openGlAllowed]).
+     */
     fun openGlSetUp() {
         // Told from inside the setup's work, just before it ends: waited for, as [openGlReady] is what the next frame reads.
         context()
-        if (drewByCpu) owner.exposed()
+        if (drewByCpu && openGlReady) owner.exposed()
     }
 
     /**
