@@ -6,7 +6,7 @@ import androidx.compose.ui.text.AnnotatedString
 
 /**
  * The system's clipboard as a native desktop window's host reaches it (an X11 or Wayland selection, the Windows
- * clipboard): plain text, as the JVM desktop's clipboard holds for Compose's text. The host gives it ([systemClipboard])
+ * clipboard): plain text, as the JVM desktop's clipboard holds for Compose's text, files and a picture. The host gives it ([systemClipboard])
  * before its window first composes; without one, nothing is copied or pasted.
  */
 interface DesktopNativeClipboard {
@@ -28,6 +28,13 @@ interface DesktopNativeClipboard {
      * field); null puts the files alone. A clipboard that holds one of the two at a time keeps the files.
      */
     fun setFiles(paths: List<String>, text: String?) = setFiles(paths)
+
+    /**
+     * The picture a program copied, as a PNG file's bytes: X11's `image/png`, Windows' "PNG" or else its bitmap (CF_DIBV5,
+     * which Windows makes of every bitmap copied) made into one. Null where the clipboard holds none; a copied file that is a
+     * picture is one of the [files].
+     */
+    fun picture(): ByteArray? = null
 }
 
 /** The clipboard the window's host gives ([DesktopNativeClipboard]). */

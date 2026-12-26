@@ -6,8 +6,9 @@ import kotlinx.cinterop.*
 import platform.windows.*
 
 /**
- * The Windows clipboard as text (CF_UNICODETEXT) and as a file list (CF_HDROP, which Explorer copies and pastes), opened for [owner], a window of the program's: what the program
- * copies it puts there whole, and what another program put there it reads at once.
+ * The Windows clipboard as text (CF_UNICODETEXT), as a file list (CF_HDROP, which Explorer copies and pastes) and as a
+ * picture to read ("PNG", CF_DIBV5), opened for [owner], a window of the program's: what the program copies it puts there
+ * whole, and what another program put there it reads at once.
  */
 internal class Win32Clipboard(private val owner: HWND) : DesktopNativeClipboard {
     override fun setText(text: String?) {
@@ -121,6 +122,34 @@ internal class Win32Clipboard(private val owner: HWND) : DesktopNativeClipboard 
             CloseClipboard()
         }
     }
+
+    // Browsers, Office and the Snipping Tool give a PNG beside the bitmap, which keeps the transparency many bitmaps lose.
+    override fun picture(): ByteArray? {
+        if (IsClipboardFormatAvailable(png) == 0 && IsClipboardFormatAvailable(CF_DIBV5.toUInt()) == 0) return null
+        if (OpenClipboard(owner) == 0) return null
+        val bitmap = try {
+            data(png)?.let(ClipboardPictures::png)?.let { return it }
+            data(CF_DIBV5.toUInt())
+        } finally {
+            CloseClipboard()
+        }
+        // Made into a PNG once the clipboard is free for other programs again.
+        return bitmap?.let(ClipboardPictures::pngOfDib)
+    }
+
+    /** What the clipboard, open, holds as [format], as it lies in memory: its size may be rounded up. */
+    private fun data(format: UInt): ByteArray? {
+        val memory = GetClipboardData(format) ?: return null
+        val source = GlobalLock(memory)?.reinterpret<ByteVar>() ?: return null
+        try {
+            val size = GlobalSize(memory)
+            return if (size == 0uL || size > Int.MAX_VALUE.toULong()) null else source.readBytes(size.toInt())
+        } finally {
+            GlobalUnlock(memory)
+        }
+    }
+
+    private val png = RegisterClipboardFormatW("PNG")
 
     private companion object {
         // The size of Win32's DROPFILES: a DWORD, a POINT of two LONGs, two BOOLs.
