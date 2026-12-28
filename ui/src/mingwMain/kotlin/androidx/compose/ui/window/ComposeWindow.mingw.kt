@@ -85,7 +85,18 @@ internal actual object WindowSystem {
 private val PEN_FOLLOWED = 50.milliseconds
 
 internal object Win32 {
-    val instance: HINSTANCE? = GetModuleHandleW(null)
+    /**
+     * The module this code is in: the program's own, or a library's where the library brings a Compose of its own. Window
+     * classes are named per module, so the two register the same name side by side.
+     */
+    val instance: HINSTANCE = memScoped {
+        val module = alloc<HMODULEVar>()
+        val flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS or GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT
+        if (GetModuleHandleExW(flags.toUInt(), staticCFunction(::windowProcedure).reinterpret(), module.ptr) == 0) {
+            error("GetModuleHandleExW failed: ${GetLastError()}")
+        }
+        module.value!!
+    }
 
     /** Set as a key press is handed to its window: the character it typed, 0 where none. */
     var typed = 0
