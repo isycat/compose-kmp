@@ -27,6 +27,7 @@ import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.PointerKeyboardModifiers
 import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.navigationevent.BackNavigationEventInput
 import androidx.compose.ui.platform.DefaultArchitectureComponentsOwner
 import androidx.compose.ui.platform.FrameRecomposer
 import androidx.compose.ui.platform.PlatformContext
@@ -323,6 +324,8 @@ internal class ComposeNativeWindow(
 
     private val windowInfo = WindowInfoImpl().apply { isWindowFocused = true }
     private val archComponentsOwner = DefaultArchitectureComponentsOwner()
+    /** Hears an Escape that nothing in the window used, which closes the popup that opened last. */
+    private val unusedKeys = BackNavigationEventInput()
     private val frameRecomposer = FrameRecomposer(DesktopNativeMainThread.dispatcher) { needsRender = true }
     private val frames = SceneFrames { needsRender = true }
     private val emptyContext = PlatformContext.Empty()
@@ -360,6 +363,7 @@ internal class ComposeNativeWindow(
         nativeWindows += this
         scene.density = Density(WindowSystem.scale)
         scene.size = IntSize(width, height)
+        archComponentsOwner.navigationEventDispatcherOwner.navigationEventDispatcher.addInput(unusedKeys)
         scene.setContent { content() }
         archComponentsOwner.enableSavedStateHandles()
         archComponentsOwner.lifecycle.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
@@ -378,6 +382,7 @@ internal class ComposeNativeWindow(
         if (disposed) return
         disposed = true
         nativeWindows -= this
+        archComponentsOwner.navigationEventDispatcherOwner.navigationEventDispatcher.removeInput(unusedKeys)
         archComponentsOwner.lifecycle.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
         archComponentsOwner.viewModelStore.clear()
         scene.close()
@@ -549,21 +554,20 @@ internal class ComposeNativeWindow(
         )
     }
 
-    /** A key pressed or released; [codePoint] the character it types, 0 where none. */
+    /** A key pressed or released; [codePoint] the character it types, 0 where none. As in Compose's own windows, an Escape that nothing used goes back: it closes a popup. */
     fun key(key: Key, pressed: Boolean, codePoint: Int, modifiers: PointerKeyboardModifiers) {
-        scene.sendKeyEvent(
-            KeyEvent(
-                InternalKeyEvent(
-                    key = key,
-                    type = if (pressed) KeyEventType.KeyDown else KeyEventType.KeyUp,
-                    codePoint = codePoint,
-                    modifiers = modifiers,
-                    // Non-null so ComposeSceneInputHandler.withTrackedModifiers never replaces OS modifiers with
-                    // DefaultPointerStateTracker (which sticks if a modifier is released while unfocused).
-                    nativeEvent = NATIVE_KEY_EVENT,
-                )
+        val event = KeyEvent(
+            InternalKeyEvent(
+                key = key,
+                type = if (pressed) KeyEventType.KeyDown else KeyEventType.KeyUp,
+                codePoint = codePoint,
+                modifiers = modifiers,
+                // Non-null so ComposeSceneInputHandler.withTrackedModifiers never replaces OS modifiers with
+                // DefaultPointerStateTracker (which sticks if a modifier is released while unfocused).
+                nativeEvent = NATIVE_KEY_EVENT,
             )
         )
+        if (!scene.sendKeyEvent(event)) unusedKeys.onKeyEvent(event)
     }
 }
 
