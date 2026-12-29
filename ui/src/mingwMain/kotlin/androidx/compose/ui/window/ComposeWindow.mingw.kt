@@ -14,6 +14,7 @@ import androidx.compose.ui.input.pointer.PointerKeyboardModifiers
 import androidx.compose.ui.input.pointer.SystemPointerIcon
 import androidx.compose.ui.platform.Win32Clipboard
 import androidx.compose.ui.platform.systemClipboard
+import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.util.DesktopNativeMainThread
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.native.concurrent.FutureState
@@ -23,12 +24,14 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeSource
 import kotlinx.cinterop.*
 import kotlinx.coroutines.Runnable
+import platform.opengl32.GL_RENDERER
 import platform.opengl32.GL_UNSIGNED_BYTE
+import platform.opengl32.glGetString
 import platform.opengl32.glReadPixels
 import platform.opengl32.glViewport
 import platform.windows.*
 
-// The windows of the Windows desktop (Win32), drawn through OpenGL (WGL): Compose's native window
+// The windows of the Windows desktop (Win32), drawn through OpenGL (WGL) or by the processor: Compose's native window
 // (ComposeWindow.desktopNative.kt) as Win32 does it.
 
 internal actual object WindowSystem {
@@ -301,23 +304,32 @@ private fun iconOf(icon: Painter, side: Int): HICON? = memScoped {
  * and the main thread does just that as a window opens.
  */
 private class OpenGlSetup(hwnd: HWND, private val dc: HDC) {
-    private class Made(val context: Long, val format: Int, val error: String?)
+    private class Made(val context: Long, val format: Int, val openGl: OpenGl)
 
     private val worker = Worker.start(name = "OpenGL setup")
     private val made = worker.execute(TransferMode.SAFE, { hwnd.rawValue.toLong() }) { window ->
         val made = setUp()
         DesktopNativeMainThread.dispatcher.dispatch(EmptyCoroutineContext, Runnable { Win32.windows[window]?.openGlSetUp() })
         made
+    }.also { worker.requestTermination() }
+
+    /** What came of it; not yet, until then. */
+    val openGl: OpenGl get() = if (made.state == FutureState.COMPUTED) made.result.openGl else OpenGl.NOT_YET
+
+    /** Waits for the setup to end. */
+    fun finish() {
+        made.result
     }
 
-    /** Whether the context is made. */
-    val ready: Boolean get() = made.state == FutureState.COMPUTED
+    /** Deletes the context, current nowhere, where one was made. */
+    fun discard() {
+        made.result.context.toCPointer<HGLRC__>()?.let(::wglDeleteContext)
+    }
 
     /** The context, once: the window has its pixel format from here on. On the main thread, which alone changes the window. */
     fun context(): HGLRC = memScoped {
         val made = made.result
-        worker.requestTermination()
-        val context = made.context.toCPointer<HGLRC__>() ?: error(made.error!!)
+        val context = made.context.toCPointer<HGLRC__>() ?: error("The system has no OpenGL")
         if (SetPixelFormat(dc, made.format, descriptor().ptr) == 0) error("The window took no OpenGL pixel format: ${GetLastError()}")
         context
     }
@@ -347,11 +359,16 @@ private class OpenGlSetup(hwnd: HWND, private val dc: HDC) {
             val gl = wglCreateContext(dc) ?: return failed("No OpenGL context for the window")
             // The driver readies the context as it is first made current; the main thread then takes it over.
             wglMakeCurrent(dc, gl)
+            val openGl = OpenGl.of(glGetString(GL_RENDERER.toUInt())?.reinterpret<ByteVar>()?.toKString())
             wglMakeCurrent(null, null)
-            Made(gl.rawValue.toLong(), format, null)
+            Made(gl.rawValue.toLong(), format, openGl)
         }
 
-        private fun failed(what: String) = Made(0, 0, "$what: ${GetLastError()}")
+        /** The windows are drawn by the processor then, and the program says why on its error output. */
+        private fun failed(what: String): Made {
+            platform.posix.fputs("$what: ${GetLastError()}\n", platform.posix.stderr)
+            return Made(0, 0, OpenGl.NONE)
+        }
 
         private fun MemScope.descriptor() = alloc<PIXELFORMATDESCRIPTOR>().apply {
             nSize = sizeOf<PIXELFORMATDESCRIPTOR>().convert()
@@ -380,14 +397,13 @@ internal class Win32SystemWindow(
 ) : SystemWindow {
     private val hwnd: HWND = Win32.createWindow(title, width, height)
     private val dc: HDC = GetDC(hwnd) ?: error("GetDC failed: ${GetLastError()}")
-    private val openGl = OpenGlSetup(hwnd, dc)
+    private val setup = OpenGlSetup(hwnd, dc)
     private var gl: HGLRC? = null
     private var cursor: HCURSOR? = LoadCursorW(null, IDC_ARROW)
     private var tracking = false
     private var drawn = false
     private var takesDrops = false
     private var cloaked = false
-    private var drewByCpu = false
     private var inSizeMove = false
     private var lastMonitor: HMONITOR? = null
     private var lastX = 0f
@@ -437,11 +453,12 @@ internal class Win32SystemWindow(
         val pixels = allocArray<ByteVar>(width * height * 4)
         glReadPixels(0, 0, width, height, GL_BGRA.toUInt(), GL_UNSIGNED_BYTE.toUInt(), pixels)
         // Rows from the bottom up, as OpenGL reads them.
-        paint(dc, pixels, width, height, topDown = false)
+        SetDIBitsToDevice(dc, 0, 0, width.toUInt(), height.toUInt(), 0, 0, 0u, height.toUInt(), pixels, bitmapInfo(width, height, topDown = false).ptr, DIB_RGB_COLORS.toUInt())
+        GdiFlush()
     }
 
-    /** [pixels], [width] by [height] in a bitmap's order of the colours (BGRA), painted on the window through [target]. */
-    private fun paint(target: HDC, pixels: CPointer<ByteVar>, width: Int, height: Int, topDown: Boolean) = memScoped {
+    /** Pixels [width] by [height] in a bitmap's order of the colours (BGRA). */
+    private fun MemScope.bitmapInfo(width: Int, height: Int, topDown: Boolean): BITMAPINFO {
         val info = alloc<BITMAPINFO>()
         info.bmiHeader.biSize = sizeOf<BITMAPINFOHEADER>().convert()
         info.bmiHeader.biWidth = width
@@ -450,8 +467,7 @@ internal class Win32SystemWindow(
         info.bmiHeader.biPlanes = 1u
         info.bmiHeader.biBitCount = 32u
         info.bmiHeader.biCompression = BI_RGB.toUInt()
-        SetDIBitsToDevice(target, 0, 0, width.toUInt(), height.toUInt(), 0, 0, 0u, height.toUInt(), pixels, info.ptr, DIB_RGB_COLORS.toUInt())
-        GdiFlush()
+        return info
     }
 
     /**
@@ -485,32 +501,60 @@ internal class Win32SystemWindow(
         SetCursor(cursor)
     }
 
-    override val openGlReady: Boolean get() = !openGlWaits && (gl != null || openGl.ready)
+    override val openGl: OpenGl get() = if (openGlWaits) OpenGl.NOT_YET else setup.openGl
 
     /**
      * The window's OpenGL is set up: where the CPU drew its frames until now, it draws again, through OpenGL, unless that
      * still waits for the program's work ([ComposeNativeWindow.openGlAllowed]).
      */
     fun openGlSetUp() {
-        // Told from inside the setup's work, just before it ends: waited for, as [openGlReady] is what the next frame reads.
+        // Told from inside the setup's work, just before it ends: waited for, as [openGl] is what the next frame reads.
+        setup.finish()
+        // Only a window drawn through it is given OpenGL's pixel format, as what the processor drew shows on others alone.
+        if (!setup.openGl.draws) return
         context()
-        if (drewByCpu && openGlReady) owner.exposed()
+        owner.openGlAllowed()
     }
 
+    override fun pixels(width: Int, height: Int): WindowPixels = Win32Pixels(width, height)
+
     /**
-     * [pixels] painted on the window with GDI, through a DC of its own: the window's is OpenGL's. Where the window
-     * is still cloaked, it is then shown.
+     * A picture in a bitmap of GDI's that the processor draws in too (a DIB section), painted on the window through a DC of
+     * its own: the window's is OpenGL's. Where the window is still cloaked, it is then shown.
      */
-    override fun showPixels(pixels: ByteArray, width: Int, height: Int) {
-        val screen = GetDCEx(hwnd, null, DCX_CACHE.toUInt()) ?: error("GetDCEx failed: ${GetLastError()}")
-        pixels.usePinned { paint(screen, it.addressOf(0), width, height, topDown = true) }
-        ReleaseDC(hwnd, screen)
-        if (cloaked) {
-            DwmFlush()
-            uncloak()
+    private inner class Win32Pixels(override val width: Int, override val height: Int) : WindowPixels {
+        private val memory: HDC = CreateCompatibleDC(null) ?: error("CreateCompatibleDC failed: ${GetLastError()}")
+        private val bitmap: HBITMAP
+        override val address: NativePtr
+        override val rowBytes = width * 4
+
+        init {
+            memScoped {
+                val bits = alloc<COpaquePointerVar>()
+                bitmap = CreateDIBSection(null, bitmapInfo(width, height, topDown = true).ptr, DIB_RGB_COLORS.toUInt(), bits.ptr, null, 0u)
+                    ?: error("No memory for the window's picture, $width by $height: ${GetLastError()}")
+                address = bits.value.rawValue
+            }
+            SelectObject(memory, bitmap)
         }
-        drawn = true
-        drewByCpu = true
+
+        override fun show(area: IntRect) {
+            val screen = GetDCEx(hwnd, null, DCX_CACHE.toUInt()) ?: error("GetDCEx failed: ${GetLastError()}")
+            BitBlt(screen, area.left, area.top, area.width, area.height, memory, area.left, area.top, SRCCOPY)
+            // Copied before the processor writes the bitmap again.
+            GdiFlush()
+            ReleaseDC(hwnd, screen)
+            if (cloaked) {
+                DwmFlush()
+                uncloak()
+            }
+            drawn = true
+        }
+
+        override fun close() {
+            DeleteDC(memory)
+            DeleteObject(bitmap)
+        }
     }
 
     override fun makeCurrent() {
@@ -521,7 +565,7 @@ internal class Win32SystemWindow(
         glViewport(0, 0, width, height)
     }
 
-    private fun context(): HGLRC = gl ?: openGl.context().also { gl = it }
+    private fun context(): HGLRC = gl ?: setup.context().also { gl = it }
 
     /**
      * The window's swaps return at once (swap interval 0): the compositor's frames pace its frames ([atNextRefresh]), and
@@ -548,7 +592,7 @@ internal class Win32SystemWindow(
         if (takesDrops) Win32Drop.refuse(hwnd)
         Win32.windows.remove(hwnd.rawValue.toLong())
         wglMakeCurrent(null, null)
-        wglDeleteContext(context())
+        setup.discard()
         ReleaseDC(hwnd, dc)
         DestroyWindow(hwnd)
     }

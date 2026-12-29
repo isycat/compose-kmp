@@ -35,7 +35,7 @@ import javax.inject.Inject
  */
 object LinuxLibraries {
     /** Raised whenever [PACKAGES] changes, so a machine unpacks the new set beside the old. */
-    private const val SET = "ubuntu-14.04-2"
+    private const val SET = "ubuntu-14.04-3"
     private const val ARCHIVE = "http://archive.ubuntu.com/ubuntu/"
     private const val TASK = "linuxLibraries"
 
@@ -46,6 +46,7 @@ object LinuxLibraries {
         "pool/main/x/x11proto-core/x11proto-core-dev_7.0.24-1_all.deb" to "93096e2e2a6ad0b8f4978b4189d031bc5177dce7f931cd51d33a5f1e27ec8855",
         "pool/main/x/x11proto-kb/x11proto-kb-dev_1.0.6-2_all.deb" to "d1bfc998cf8237291eaf913dc703a6cb7ea02d127a347d275767b1d1adc7d654",
         "pool/main/x/x11proto-input/x11proto-input-dev_2.3-1_all.deb" to "d80943d8e56d6b984815d01fe2fe6d1fd305464557222d272632c9adaa471a60",
+        "pool/main/libx/libxext/libxext6_1.3.2-1_amd64.deb" to "dbb408e9f3fafc406350cdfc04e1668033468d1b662201df48fe30188115bb8f",
         "pool/main/libx/libxcb/libxcb1_1.10-2ubuntu1_amd64.deb" to "0cfedaf1edf8a3dc92d2b522f891ddbe3c417ef911ab9c84aaf1ac3b951ab176",
         "pool/main/libx/libxcb/libxcb1-dev_1.10-2ubuntu1_amd64.deb" to "0d7fb48c48565d2a5cdf54e964f6eacbcad50659f862acbf048d4810ddafb024",
         "pool/main/libx/libx11/libx11-xcb1_1.6.2-1ubuntu2_amd64.deb" to "0bbaba8d4536c014edbfc3f3d7223edfaa47ea9385eeeedbaab6f2f35a250795",

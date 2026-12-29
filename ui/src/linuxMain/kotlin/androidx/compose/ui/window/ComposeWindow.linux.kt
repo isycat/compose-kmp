@@ -21,7 +21,7 @@ import platform.posix.pollfd
 import platform.posix.read
 import platform.posix.write
 
-// The windows on the X11 display (DISPLAY), drawn through OpenGL (GLX): Compose's native window (ComposeWindow.desktopNative.kt)
+// The windows on the X11 display (DISPLAY), drawn through OpenGL (GLX) or by the processor: Compose's native window (ComposeWindow.desktopNative.kt)
 // as X11 does it.
 
 internal actual object WindowSystem {
@@ -119,6 +119,24 @@ internal object X11 {
         }
     }
 
+    /**
+     * The look of the display's windows that OpenGL can draw on; null where there is no OpenGL: the system has no libGL, or
+     * the display no GLX. Calling a function of a library that isn't there ends the program, so it is looked for first.
+     */
+    val glxVisual: CPointer<XVisualInfo>? = if (!has("libGL.so.1") || glXQueryExtension(display, null, null) == 0) null else {
+        val attributes = intArrayOf(
+            GLX_RGBA, GLX_DOUBLEBUFFER, GLX_RED_SIZE, 8, GLX_GREEN_SIZE, 8, GLX_BLUE_SIZE, 8, GLX_ALPHA_SIZE, 8,
+            GLX_STENCIL_SIZE, 8, 0,
+        )
+        attributes.usePinned { glXChooseVisual(display, screen, it.addressOf(0)) }
+    }
+
+    /** What plays the display's graphics card; null until a window has asked ([X11SystemWindow.openGl]). */
+    var openGl: OpenGl? = null
+
+    /** Whether the system has [library]. */
+    fun has(library: String): Boolean = platform.posix.dlopen(library, platform.posix.RTLD_LAZY or platform.posix.RTLD_GLOBAL) != null
+
     fun cursor(shape: Int): Cursor = cursors.getOrPut(shape) { XCreateFontCursor(display, shape.toUInt()) }
 
     /** Waits until the display or the main thread's queue has work, or [timeoutMillis] passed (-1: without end). */
@@ -144,29 +162,30 @@ internal class X11SystemWindow(
 ) : SystemWindow {
     private val display = X11.display
     override val id: ULong
-    private val gl: GLXContext
+    private val visual: CPointer<Visual>?
+    private val depth: Int
+
+    /** The window's context, where the system has OpenGL; made as the window first draws through it. */
+    private val gl: Lazy<GLXContext>?
     private val input: XIC?
 
     init {
-        val attributes = intArrayOf(
-            GLX_RGBA, GLX_DOUBLEBUFFER, GLX_RED_SIZE, 8, GLX_GREEN_SIZE, 8, GLX_BLUE_SIZE, 8, GLX_ALPHA_SIZE, 8,
-            GLX_STENCIL_SIZE, 8, 0,
-        )
-        val visual = attributes.usePinned { glXChooseVisual(display, X11.screen, it.addressOf(0)) }
-            ?: error("The X11 display offers no OpenGL visual with 8-bit colour and stencil")
+        // One that OpenGL can draw on wherever there is any: the processor's pictures show on it too, should it be needed later.
+        val glx = X11.glxVisual
+        visual = if (glx != null) glx.pointed.visual else XDefaultVisual(display, X11.screen)
+        depth = if (glx != null) glx.pointed.depth else XDefaultDepth(display, X11.screen)
         val root = XRootWindow(display, X11.screen)
         id = memScoped {
             val set = alloc<XSetWindowAttributes>()
-            set.colormap = XCreateColormap(display, root, visual.pointed.visual, AllocNone)
+            set.colormap = XCreateColormap(display, root, visual, AllocNone)
             set.event_mask = ExposureMask or KeyPressMask or KeyReleaseMask or ButtonPressMask or ButtonReleaseMask or
                 PointerMotionMask or StructureNotifyMask or FocusChangeMask or EnterWindowMask or LeaveWindowMask or PropertyChangeMask
             XCreateWindow(
-                display, root, 0, 0, width.toUInt(), height.toUInt(), 0u, visual.pointed.depth, InputOutput.toUInt(),
-                visual.pointed.visual, (CWColormap or CWEventMask).toULong(), set.ptr,
+                display, root, 0, 0, width.toUInt(), height.toUInt(), 0u, depth, InputOutput.toUInt(),
+                visual, (CWColormap or CWEventMask).toULong(), set.ptr,
             )
         }
-        gl = glXCreateContext(display, visual, null, 1) ?: error("No OpenGL context for the window")
-        XFree(visual)
+        gl = glx?.let { lazy { glXCreateContext(display, it, null, 1) ?: error("No OpenGL context for the window") } }
         memScoped {
             val protocols = alloc<AtomVar>()
             protocols.value = X11.wmDeleteWindow
@@ -225,14 +244,20 @@ internal class X11SystemWindow(
         XDefineCursor(display, id, X11.cursor(cursorShape(icon)))
     }
 
-    /** GLX is set up as the window opens, so its frames are drawn through OpenGL from the first. */
-    override val openGlReady = true
+    /** Known from the first frame on, as the display's first window asks its OpenGL what draws. */
+    override val openGl: OpenGl
+        get() {
+            if (gl == null) return OpenGl.NONE
+            return X11.openGl ?: run {
+                makeCurrent()
+                OpenGl.of(glGetString(GL_RENDERER.toUInt())?.reinterpret<ByteVar>()?.toKString()).also { X11.openGl = it }
+            }
+        }
 
-    override fun showPixels(pixels: ByteArray, width: Int, height: Int) =
-        error("An X11 window's OpenGL is ready from the first frame, which it draws")
+    override fun pixels(width: Int, height: Int): WindowPixels = X11Pixels(display, id, visual, depth, width, height)
 
     override fun makeCurrent() {
-        glXMakeCurrent(display, id, gl)
+        glXMakeCurrent(display, id, checkNotNull(gl) { "The X11 display has no OpenGL" }.value)
     }
 
     /**
@@ -257,8 +282,10 @@ internal class X11SystemWindow(
     override fun destroy() {
         X11.windows.remove(id)
         X11.pens?.remove(id)
-        glXMakeCurrent(display, 0UL, null)
-        glXDestroyContext(display, gl)
+        if (gl != null && gl.isInitialized()) {
+            glXMakeCurrent(display, 0UL, null)
+            glXDestroyContext(display, gl.value)
+        }
         input?.let { XDestroyIC(it) }
         XDestroyWindow(display, id)
         XFlush(display)

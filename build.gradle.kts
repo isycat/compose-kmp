@@ -149,7 +149,7 @@ fun jetbrainsModule(name: String): String =
 val ours = modules.keys.associate { jetbrainsModule(it) to ":$it" } + ("org.jetbrains.skiko:skiko" to ":skiko")
 
 /** The system's libraries each module calls on Linux. */
-val linuxLibraries = mapOf("ui" to listOf("libX11.so.6", "libX11-xcb.so.1", "libxcb.so.1", "libxcb-present.so.0", "libGL.so.1"))
+val linuxLibraries = mapOf("ui" to listOf("libX11.so.6", "libX11-xcb.so.1", "libxcb.so.1", "libxcb-present.so.0", "libGL.so.1", "libXext.so.6"))
 
 // Snapshots always overwrite in-place on repo.isycat.com; immutable releases skip if already uploaded.
 subprojects {

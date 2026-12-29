@@ -38,6 +38,7 @@ import androidx.compose.ui.scene.CanvasLayersComposeScene
 import androidx.compose.ui.scene.ComposeScenePointer
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.DpSize
+import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.toDpSize
@@ -48,6 +49,7 @@ import androidx.lifecycle.enableSavedStateHandles
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
+import kotlinx.cinterop.toKString
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -55,7 +57,6 @@ import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import org.jetbrains.skia.BackendRenderTarget
-import org.jetbrains.skia.Bitmap
 import org.jetbrains.skia.ColorSpace
 import org.jetbrains.skia.DirectContext
 import org.jetbrains.skia.FramebufferFormat
@@ -89,7 +90,9 @@ class NativeWindow internal constructor(internal val compose: ComposeNativeWindo
 }
 
 /**
- * Opens a window drawing [content] through OpenGL: Compose's macOS Window, for Linux (X11) and Windows (Win32).
+ * Opens a window drawing [content]: Compose's macOS Window, for Linux (X11) and Windows (Win32). It is drawn through
+ * OpenGL, or by the processor alone where the system has no OpenGL or a processor would only play the graphics card
+ * ([WindowGraphics.need]).
  * [onCloseRequest] runs when the person asks the system to close it; by default the window closes. The program then
  * runs [runWindows] on its main thread.
  */
@@ -158,8 +161,7 @@ var windowsAppId: String? = null
  * early as without it, and draw through OpenGL once it has ended, however it ended: done, failed or cancelled. Work that
  * goes on for longer than 10 seconds is waited for no more. A window that has drawn through OpenGL goes on doing so.
  *
- * Set on the main thread, before the first window opens; null waits for nothing. An X11 window draws every frame through
- * OpenGL, so nothing there reads it.
+ * Set on the main thread, before the first window opens; null waits for nothing. Nothing on X11 reads it.
  */
 var windowsOpenGlAfter: Job?
     get() = openGlWait?.work
@@ -213,10 +215,28 @@ fun atNextRefresh(onRefresh: () -> Unit): Boolean = WindowSystem.atNextRefresh(o
 object WindowGraphics {
     /**
      * The Skia context of the window drawing its frame now, its OpenGL context current: from before its content draws
-     * until its [afterFrame] actions have run. Null outside a frame, and in a frame drawn without OpenGL (a first frame
-     * shown before the window's OpenGL is ready).
+     * until its [afterFrame] actions have run. Null outside a frame, and in a frame the processor draws: a first frame
+     * shown before the window's OpenGL is ready, or every one, where none comes ([comes]).
      */
     val context: DirectContext? get() = drawingWindow?.context
+
+    /**
+     * Whether the window drawing now, or outside a frame the one opened first, draws through OpenGL, now or once that is
+     * ready. False where the processor draws it: the system has no OpenGL, or plays the graphics card itself and nothing
+     * [need]s it.
+     */
+    val comes: Boolean get() = (drawingWindow ?: nativeWindows.firstOrNull())?.let { it.context != null || it.system.openGl.let { gl -> gl == OpenGl.NOT_YET || gl.draws } } ?: true
+
+    /**
+     * Has the windows draw through OpenGL wherever the system has any, also where the processor plays the graphics card
+     * and would draw them faster by itself: for content that cannot do without [context]. Those open draw again. For the
+     * rest of the program; on the main thread.
+     */
+    fun need() {
+        if (openGlNeeded) return
+        openGlNeeded = true
+        for (window in nativeWindows.toList()) window.openGlAllowed()
+    }
 
     /**
      * Runs [action] once, after the frame of the window drawing now is flushed and swapped, its OpenGL context still
@@ -225,6 +245,42 @@ object WindowGraphics {
      */
     fun afterFrame(action: () -> Unit) {
         drawingWindow?.afterFrame?.add(action) ?: afterNextFrame.add(action)
+    }
+}
+
+/** Whether content needs OpenGL ([WindowGraphics.need]). */
+private var openGlNeeded = false
+
+/** What the person or a test has the windows drawn by, whatever the system has: Skiko's own setting on the JVM. */
+@OptIn(kotlinx.cinterop.ExperimentalForeignApi::class)
+private val chosen: String? = platform.posix.getenv("SKIKO_RENDER_API")?.toKString()?.uppercase()
+
+/** A window's OpenGL. */
+internal enum class OpenGl {
+    /** Still being set up. */
+    NOT_YET,
+
+    /** The system has none. */
+    NONE,
+
+    /** The processor plays the graphics card. */
+    EMULATED,
+    CARD;
+
+    /** Whether a window with it draws through it. */
+    val draws: Boolean
+        get() = when (this) {
+            NOT_YET, NONE -> false
+            EMULATED -> if (chosen == "OPENGL") true else chosen?.startsWith("SOFTWARE") != true && openGlNeeded
+            CARD -> chosen?.startsWith("SOFTWARE") != true
+        }
+
+    companion object {
+        /** Which it is by OpenGL's own name for what draws ([GL_RENDERER]): Mesa's two, and Windows' own OpenGL. */
+        fun of(renderer: String?): OpenGl =
+            if (renderer != null && EMULATORS.any { renderer.contains(it, ignoreCase = true) }) EMULATED else CARD
+
+        private val EMULATORS = listOf("llvmpipe", "softpipe", "swrast", "Software Rasterizer", "SwiftShader", "GDI Generic", "Microsoft Basic Render")
     }
 }
 
@@ -273,15 +329,15 @@ internal interface SystemWindow {
     fun show(drawFirst: () -> Unit)
 
     /**
-     * Whether the window's OpenGL is set up and may draw. A system may set it up on a thread of its own as the window
-     * opens (Win32, where the driver takes most of the time a window takes to open), and there the program's own work may
-     * hold it back too ([openGlWaits]); until then the window's frames are drawn by the CPU and shown with [showPixels],
-     * and then the window is told to draw again ([ComposeNativeWindow.exposed], [ComposeNativeWindow.openGlAllowed]).
+     * The window's OpenGL. A system may set it up on a thread of its own as the window opens (Win32, where the driver takes
+     * most of the time a window takes to open), and there the program's own work may hold it back too ([openGlWaits]); until
+     * then the processor draws the window's frames ([pixels]), and then the window is told to draw again
+     * ([ComposeNativeWindow.openGlAllowed]).
      */
-    val openGlReady: Boolean
+    val openGl: OpenGl
 
-    /** Shows [pixels], [width] by [height] N32 pixels row by row, as the window's frame. */
-    fun showPixels(pixels: ByteArray, width: Int, height: Int)
+    /** Memory for a picture of the window, [width] by [height], drawn by the processor. */
+    fun pixels(width: Int, height: Int): WindowPixels
 
     /** Makes the window's OpenGL context the thread's. */
     fun makeCurrent()
@@ -357,6 +413,9 @@ internal class ComposeNativeWindow(
     internal val afterFrame = ArrayList<() -> Unit>()
     private var surface: Surface? = null
     private var target: BackendRenderTarget? = null
+
+    /** The window's picture where the processor draws it. */
+    private var picture: ProcessorDrawing? = null
     private val start = TimeSource.Monotonic.markNow()
 
     init {
@@ -387,10 +446,11 @@ internal class ComposeNativeWindow(
         archComponentsOwner.viewModelStore.clear()
         scene.close()
         frameRecomposer.close()
-        system.makeCurrent()
+        if (context != null) system.makeCurrent()
         surface?.close()
         target?.close()
         context?.close()
+        picture?.close()
         system.destroy()
     }
 
@@ -430,9 +490,9 @@ internal class ComposeNativeWindow(
         return drew
     }
 
-    /** Runs the frame and shows what it draws: on the window's OpenGL framebuffer, or as pixels before its OpenGL is ready. */
+    /** Runs the frame and shows what it draws: on the window's OpenGL framebuffer, or by the processor. */
     private fun runFrame(): Boolean {
-        val byOpenGl = context != null || system.openGlReady
+        val byOpenGl = context != null || system.openGl.draws
         // Current before anything of the frame runs, as what leaves the composition may free what it held there.
         if (byOpenGl) system.makeCurrent()
         val size = IntSize(width, height)
@@ -440,24 +500,21 @@ internal class ComposeNativeWindow(
         windowInfo.containerDpSize = size.toSize().toDpSize(scene.density)
         return frames.run(scene, frameRecomposer, start.elapsedNow().inWholeNanoseconds) {
             // What ran in the frame may have closed the window.
-            if (!disposed) if (byOpenGl) drawByOpenGl() else drawByCpu()
+            if (!disposed) if (byOpenGl) drawByOpenGl() else drawByProcessor()
         }
     }
 
-    private fun drawByCpu() {
-        val bitmap = Bitmap()
-        try {
-            bitmap.allocN32Pixels(width, height)
-            draw(org.jetbrains.skia.Canvas(bitmap))
-            system.showPixels(bitmap.readPixels() ?: error("Skia read no pixels from the window's frame"), width, height)
-        } finally {
-            bitmap.close()
-        }
+    private fun drawByProcessor() {
+        val picture = picture ?: ProcessorDrawing(system.pixels(width, height)).also { picture = it }
+        val whole = IntRect(0, 0, picture.pixels.width, picture.pixels.height)
+        picture.draw(whole, ::draw)
+        picture.pixels.show(whole)
     }
 
     private fun drawByOpenGl() {
         val context = context ?: DirectContext.makeGL().also {
             context = it
+            picture?.close(); picture = null
             system.swapsAtOnce()
         }
         val surface = surface ?: run {
@@ -486,7 +543,7 @@ internal class ComposeNativeWindow(
 
     /** What its OpenGL waited for has ended ([windowsOpenGlAfter]): it draws again through OpenGL, or as that is set up. */
     fun openGlAllowed() {
-        if (context == null && system.openGlReady) frames.lost()
+        if (context == null && system.openGl.draws) frames.lost()
     }
 
     /** The window is now [w] by [h] device pixels. */
@@ -496,6 +553,7 @@ internal class ComposeNativeWindow(
         height = h
         surface?.close(); surface = null
         target?.close(); target = null
+        picture?.close(); picture = null
         scene.size = IntSize(w, h)
         frames.lost()
     }

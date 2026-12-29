@@ -1,5 +1,91 @@
-# Linux windows: Xlib, its keyboard extension and cursors, and GLX, from the Linux desktop's libraries
+# Linux windows: Xlib, its keyboard extension and cursors, GLX, and pictures in memory shared with the server, from the Linux desktop's libraries
 # (ditto.gradle.LinuxLibraries).
 package = androidx.compose.ui.platform.x11
 headers = X11/Xlib.h X11/Xutil.h X11/XKBlib.h X11/keysym.h X11/cursorfont.h X11/Xatom.h GL/glx.h
 headerFilter = X11/** GL/**
+---
+// MIT-SHM (libXext): the few entry points the windows take, as X11/extensions/XShm.h declares them.
+#include <stdlib.h>
+#include <sys/ipc.h>
+#include <sys/shm.h>
+
+typedef struct { unsigned long shmseg; int shmid; char *shmaddr; Bool readOnly; } XShmSegmentInfo;
+Bool XShmQueryExtension(Display *display);
+Status XShmAttach(Display *display, XShmSegmentInfo *info);
+Status XShmDetach(Display *display, XShmSegmentInfo *info);
+XImage *XShmCreateImage(Display *display, Visual *visual, unsigned int depth, int format, char *data, XShmSegmentInfo *info, unsigned int width, unsigned int height);
+Status XShmPutImage(Display *display, Drawable drawable, GC gc, XImage *image, int src_x, int src_y, int dst_x, int dst_y, unsigned int width, unsigned int height, Bool send_event);
+
+struct window_pixels { XImage *image; XShmSegmentInfo segment; Bool shared; };
+
+static int window_pixels_refused;
+static int window_pixels_error(Display *display, XErrorEvent *event) { window_pixels_refused = 1; return 0; }
+
+// Shared with the server where it is on this machine and lets us (it can't where a container keeps their memory apart).
+static Bool window_pixels_share(Display *display, struct window_pixels *pixels, Visual *visual, unsigned int depth, unsigned int width, unsigned int height) {
+    XImage *image = XShmCreateImage(display, visual, depth, ZPixmap, NULL, &pixels->segment, width, height);
+    if (!image) return False;
+    pixels->segment.shmid = shmget(IPC_PRIVATE, (size_t) image->bytes_per_line * height, IPC_CREAT | 0600);
+    if (pixels->segment.shmid == -1) { XDestroyImage(image); return False; }
+    pixels->segment.shmaddr = image->data = (char *) shmat(pixels->segment.shmid, NULL, 0);
+    pixels->segment.readOnly = False;
+    if (image->data == (char *) -1) {
+        shmctl(pixels->segment.shmid, IPC_RMID, NULL);
+        image->data = NULL; XDestroyImage(image);
+        return False;
+    }
+    XSync(display, False);
+    window_pixels_refused = 0;
+    XErrorHandler before = XSetErrorHandler(window_pixels_error);
+    Status attached = XShmAttach(display, &pixels->segment);
+    XSync(display, False);
+    XSetErrorHandler(before);
+    // Gone once both have let go of it, however the program ends.
+    shmctl(pixels->segment.shmid, IPC_RMID, NULL);
+    if (!attached || window_pixels_refused) {
+        shmdt(pixels->segment.shmaddr);
+        image->data = NULL; XDestroyImage(image);
+        return False;
+    }
+    pixels->image = image;
+    pixels->shared = True;
+    return True;
+}
+
+static Bool window_pixels_open(Display *display, struct window_pixels *pixels, Bool may_share, Visual *visual, unsigned int depth, unsigned int width, unsigned int height) {
+    pixels->image = NULL;
+    pixels->shared = False;
+    if (may_share && window_pixels_share(display, pixels, visual, depth, width, height)) return True;
+    char *data = (char *) malloc((size_t) width * height * 4);
+    if (!data) return False;
+    pixels->image = XCreateImage(display, visual, depth, ZPixmap, 0, data, width, height, 32, width * 4);
+    if (!pixels->image) { free(data); return False; }
+    return True;
+}
+
+// 1 where the pixels are as the processor draws them: 32 bits each, blue first.
+static Bool window_pixels_fit(struct window_pixels *pixels) {
+    XImage *image = pixels->image;
+    return image->bits_per_pixel == 32 && image->byte_order == LSBFirst && image->red_mask == 0xff0000 && image->green_mask == 0xff00 && image->blue_mask == 0xff;
+}
+
+static void window_pixels_show(Display *display, struct window_pixels *pixels, Drawable window, GC gc, int x, int y, unsigned int width, unsigned int height) {
+    if (pixels->shared) {
+        XShmPutImage(display, window, gc, pixels->image, x, y, x, y, width, height, False);
+        // The server reads the memory when it comes to it: waited for, as the next frame is written there.
+        XSync(display, False);
+    } else {
+        XPutImage(display, window, gc, pixels->image, x, y, x, y, width, height);
+        XFlush(display);
+    }
+}
+
+static void window_pixels_close(Display *display, struct window_pixels *pixels) {
+    if (pixels->shared) {
+        XShmDetach(display, &pixels->segment);
+        XSync(display, False);
+        shmdt(pixels->segment.shmaddr);
+        pixels->image->data = NULL;
+    }
+    XDestroyImage(pixels->image);
+}
