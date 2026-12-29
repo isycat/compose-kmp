@@ -7,7 +7,7 @@ apply(plugin = "org.jetbrains.kotlin.multiplatform")
 apply(plugin = "maven-publish")
 
 group = "com.isycat.compose"
-val skikoRevision = providers.gradleProperty("skikoRevision").orElse("4").get()
+val skikoRevision = providers.gradleProperty("skikoRevision").orElse("5").get()
 version = providers.gradleProperty("skikoPublishVersion").orElse("${libs.versions.skiko.get()}-$skikoRevision").get()
 
 val skiaWindows: String? = providers.gradleProperty("ditto.skia.windows").orNull

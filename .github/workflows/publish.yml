@@ -22,10 +22,10 @@ on:
         type: string
         default: '10'
       skiko_revision:
-        description: 'Skiko revision suffix (used in release mode, default 4)'
+        description: 'Skiko revision suffix (used in release mode, default 5)'
         required: false
         type: string
-        default: '4'
+        default: '5'
 
 concurrency:
   group: compose-kmp-${{ github.ref }}
@@ -107,7 +107,7 @@ jobs:
 
           if [ "$REF_TYPE" = "tag" ] || { [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_MODE" = "release" ]; }; then
             CREV="${INPUT_COMPOSE_REV:-10}"
-            SREV="${INPUT_SKIKO_REV:-4}"
+            SREV="${INPUT_SKIKO_REV:-5}"
             if [ "$REF_TYPE" = "tag" ]; then
               # Tag format: release-1.13.0-11 -> use tag version directly
               PUB_VER="${REF_NAME#release-}"
