@@ -34,6 +34,7 @@ Linux and Windows get the libraries built here. Every other target gets JetBrain
 
 - **Linux** programs need no linker options and no development packages. They find X11, OpenGL and fontconfig on the system they run on.
 - **Windows** programs need `skiko-windows-x64.dll` and `icudtl.dat` beside the `.exe`, from the `runtime` zip of `com.isycat.compose:skiko-mingwx64`.
+- Skia draws with the fastest instructions the processor has (AVX2, AVX-512), which round a little otherwise. **Tests that hold pictures against kept ones** run with `SKIKO_CPU=baseline` in the environment: then Linux and Windows programs draw the same on every x64 processor, more slowly.
 - For Skiko itself, name `com.isycat.compose:skiko`. Beside this library, `org.jetbrains.skiko:skiko` would give a Linux program Skiko twice, which Kotlin/Native refuses.
 - JetBrains' other Compose libraries (Material 3, resources) and libraries built on Compose have no Linux or Windows native build here.
 

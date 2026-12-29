@@ -7,7 +7,7 @@ apply(plugin = "org.jetbrains.kotlin.multiplatform")
 apply(plugin = "maven-publish")
 
 group = "com.isycat.compose"
-val skikoRevision = providers.gradleProperty("skikoRevision").orElse("5").get()
+val skikoRevision = providers.gradleProperty("skikoRevision").orElse("6").get()
 version = providers.gradleProperty("skikoPublishVersion").orElse("${libs.versions.skiko.get()}-$skikoRevision").get()
 
 val skiaWindows: String? = providers.gradleProperty("ditto.skia.windows").orNull
@@ -128,6 +128,9 @@ configure<KotlinMultiplatformExtension> {
     compilerOptions { freeCompilerArgs.add("-Xexpect-actual-classes") }
 }
 tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompilationTask<*>>().configureEach { dependsOn(skikoSources) }
+
+// The pictures its tests hold against kept ones are the same on every processor (BaselineTest).
+tasks.withType<org.jetbrains.kotlin.gradle.targets.native.tasks.KotlinNativeTest>().configureEach { environment("SKIKO_CPU", "baseline") }
 
 val runtimeZip = tasks.register<Zip>("skiaWindowsRuntime") {
     description = "Packs Skia's Windows DLL, ICU's data, and third-party notices for mingwX64 consumers."
