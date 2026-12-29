@@ -307,28 +307,31 @@ private class OpenGlSetup(hwnd: HWND, private val dc: HDC) {
     private class Made(val context: Long, val format: Int, val openGl: OpenGl)
 
     private val worker = Worker.start(name = "OpenGL setup")
-    private val made = worker.execute(TransferMode.SAFE, { hwnd.rawValue.toLong() }) { window ->
+    private val future = worker.execute(TransferMode.SAFE, { hwnd.rawValue.toLong() }) { window ->
         val made = setUp()
         DesktopNativeMainThread.dispatcher.dispatch(EmptyCoroutineContext, Runnable { Win32.windows[window]?.openGlSetUp() })
         made
     }.also { worker.requestTermination() }
 
+    /** What the setup made, waited for; kept, as a future gives its result once only. On the main thread. */
+    private val made: Made by lazy(LazyThreadSafetyMode.NONE) { future.result.also { ended = true } }
+    private var ended = false
+
     /** What came of it; not yet, until then. */
-    val openGl: OpenGl get() = if (made.state == FutureState.COMPUTED) made.result.openGl else OpenGl.NOT_YET
+    val openGl: OpenGl get() = if (ended || future.state == FutureState.COMPUTED) made.openGl else OpenGl.NOT_YET
 
     /** Waits for the setup to end. */
     fun finish() {
-        made.result
+        made
     }
 
     /** Deletes the context, current nowhere, where one was made. */
     fun discard() {
-        made.result.context.toCPointer<HGLRC__>()?.let(::wglDeleteContext)
+        made.context.toCPointer<HGLRC__>()?.let(::wglDeleteContext)
     }
 
     /** The context, once: the window has its pixel format from here on. On the main thread, which alone changes the window. */
     fun context(): HGLRC = memScoped {
-        val made = made.result
         val context = made.context.toCPointer<HGLRC__>() ?: error("The system has no OpenGL")
         if (SetPixelFormat(dc, made.format, descriptor().ptr) == 0) error("The window took no OpenGL pixel format: ${GetLastError()}")
         context
