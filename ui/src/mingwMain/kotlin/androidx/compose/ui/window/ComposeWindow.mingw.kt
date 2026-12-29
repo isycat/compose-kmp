@@ -212,6 +212,8 @@ internal object Win32 {
             "crosshair" -> IDC_CROSS
             "ew-resize" -> IDC_SIZEWE
             "ns-resize" -> IDC_SIZENS
+            "nwse-resize" -> IDC_SIZENWSE
+            "nesw-resize" -> IDC_SIZENESW
             else -> IDC_ARROW
         },
     )
