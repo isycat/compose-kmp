@@ -102,7 +102,7 @@ configure<KotlinMultiplatformExtension> {
         val nativeMain = create("skikoNativeMain") {
             dependsOn(nativeJsMain)
             kotlin.srcDir(upstream("nativeMain"))
-            kotlin.exclude("**/skiko/Resources.native.kt")
+            kotlin.exclude("**/skiko/Resources.native.kt", "**/impl/Library.native.kt")
         }
         getByName("mingwX64Main").dependsOn(nativeMain)
         val posixMain = create("posixMain") {

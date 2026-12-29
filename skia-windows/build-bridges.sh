@@ -85,6 +85,8 @@ done
 includes+=("-I$skiko/src/nativeJsMain/cpp" "-I$skiko/src/commonMain/cpp/common/include")
 
 sources=$(find "$skiko/src/commonMain/cpp/common" "$skiko/src/nativeJsMain/cpp" -name '*.cc' -o -name '*.cpp' | sort)
+cp "$here/start.cpp" "$work/start.cpp"
+sources+=$'\n'"$work/start.cpp"
 echo "$(echo "$sources" | wc -l) sources"
 export COMPILE_ARGS="/nologo /c /O2 /std:c++20 /utf-8 /GR- /MT /EHs-c- $SYSROOT ${defines[*]} ${includes[*]}"
 echo "$sources" | xargs -P "${BUILD_JOBS:-$(nproc)}" -I{} bash -c 'src="{}"; obj="'"$out"'/obj/$(echo "$src" | md5sum | cut -c1-12)-$(basename "${src%.*}").obj"; $COMPILE $COMPILE_ARGS "/Fo$obj" -- "$src" || { echo "FAILED $src"; exit 255; }'
