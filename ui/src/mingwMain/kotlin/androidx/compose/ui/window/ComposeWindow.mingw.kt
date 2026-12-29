@@ -686,6 +686,8 @@ internal class Win32SystemWindow(
                 val w = low(lParam)
                 val h = high(lParam)
                 owner.resized(w, h)
+                // Also at the size it had, as restored after it was minimized: Windows may have let go of what it showed.
+                owner.exposed()
                 if (drawn && w > 0 && h > 0) {
                     owner.renderNow()
                     ValidateRect(hwnd, null)
