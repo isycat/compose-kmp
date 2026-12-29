@@ -2,6 +2,7 @@
 
 package androidx.compose.ui.window
 
+import androidx.compose.ui.InternalComposeUiApi
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.isNumpadCharacter
@@ -163,6 +164,16 @@ internal object X11 {
     }
 }
 
+/**
+ * Lets go of the pointer, which the window holds while a button is down in it, for the window manager to take: it moves or
+ * sizes the window from then on (_NET_WM_MOVERESIZE), and the button's release goes to it. The interface is told of the
+ * release now, after the event it is in.
+ */
+@InternalComposeUiApi
+fun NativeWindow.letGoOfPointer() {
+    if (isOpen) X11.windows[id]?.letGoOfPointer()
+}
+
 internal class X11SystemWindow(
     private val owner: ComposeNativeWindow,
     title: String,
@@ -221,6 +232,34 @@ internal class X11SystemWindow(
         XMapWindow(display, id)
         XSync(display, 0)
         drawFirst()
+    }
+
+    fun letGoOfPointer() = memScoped {
+        XUngrabPointer(display, CurrentTime.toULong())
+        val top = alloc<ULongVar>()
+        val child = alloc<ULongVar>()
+        val at = allocArray<IntVar>(4)
+        val held = alloc<UIntVar>()
+        if (XQueryPointer(display, id, top.ptr, child.ptr, at, at + 1, at + 2, at + 3, held.ptr) != 0 && held.value and Button1Mask.toUInt() != 0u) {
+            val event = alloc<XEvent>()
+            val up = event.xbutton
+            up.type = ButtonRelease
+            up.window = id
+            up.root = top.value
+            up.subwindow = 0u
+            up.time = CurrentTime.toULong()
+            up.x_root = at[0]
+            up.y_root = at[1]
+            up.x = at[2]
+            up.y = at[3]
+            up.state = held.value
+            up.button = Button1.toUInt()
+            up.same_screen = 1
+            XSendEvent(display, id, 0, ButtonReleaseMask, event.ptr)
+        }
+        // The server has let go of it by when this returns, whatever connection the window manager is asked on.
+        XSync(display, 0)
+        Unit
     }
 
     override fun setTitle(title: String) {
