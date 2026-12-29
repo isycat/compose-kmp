@@ -3,6 +3,9 @@
 package androidx.compose.ui.window
 
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.isNumpadCharacter
+import androidx.compose.ui.input.key.isNumpadNavigation
 import androidx.compose.ui.input.key.keyOfKeysym
 import androidx.compose.ui.input.pointer.PointerButton
 import androidx.compose.ui.input.pointer.PointerEventType
@@ -106,14 +109,20 @@ internal object X11 {
      * The modifier bit AltGr sets: the one the display maps ISO_Level3_Shift to (Mod5 as XKB maps it), as AWT finds it;
      * 0 where no key is mapped to it.
      */
-    val altGraphMask: UInt by lazy {
-        val code = XKeysymToKeycode(display, XK_ISO_Level3_Shift.convert())
+    val altGraphMask: UInt by lazy { maskOf(XK_ISO_Level3_Shift) }
+
+    /** The modifier bit Num Lock sets, usually Mod2; 0 where no key is mapped to it. */
+    val numLockMask: UInt by lazy { maskOf(XK_Num_Lock) }
+
+    /** The modifier bit the display maps the key of [keysym] to; 0 where it has none. */
+    private fun maskOf(keysym: Int): UInt {
+        val code = XKeysymToKeycode(display, keysym.convert())
         val map = XGetModifierMapping(display)
-        if (code.toInt() == 0 || map == null) return@lazy 0u
+        if (code.toInt() == 0 || map == null) return 0u
         try {
             val perModifier = map.pointed.max_keypermod
             val keys = map.pointed.modifiermap!!
-            (0 until 8).firstOrNull { m -> (0 until perModifier).any { keys[m * perModifier + it] == code } }?.let { 1u shl it } ?: 0u
+            return (0 until 8).firstOrNull { m -> (0 until perModifier).any { keys[m * perModifier + it] == code } }?.let { 1u shl it } ?: 0u
         } finally {
             XFreeModifiermap(map)
         }
@@ -389,8 +398,27 @@ internal class X11SystemWindow(
         pointer(if (pressed) PointerEventType.Press else PointerEventType.Release, event.x, event.y, event.state, button)
     }
 
+    /** The numpad's keys held down, by their keycodes, as their presses were told: Num Lock or Shift may change before one is released. */
+    private val numpadHeld = HashMap<UInt, Key>()
+
+    /**
+     * The key of [event]: named by its unshifted keysym, except that a key of the numpad's digits is the digit where it types one,
+     * which the display decides (by Num Lock and Shift, and by the keyboard's settings).
+     */
+    private fun keyOf(event: XEvent, pressed: Boolean): Key = memScoped {
+        val code = event.xkey.keycode
+        val plain = XLookupKeysym(event.xkey.ptr, 0).toLong()
+        if (!isNumpadNavigation(plain)) return keyOfKeysym(plain)
+        if (!pressed) numpadHeld.remove(code)?.let { return it }
+        val typed = alloc<KeySymVar>()
+        XLookupString(event.xkey.ptr, null, 0, typed.ptr, null)
+        val key = keyOfKeysym(if (isNumpadCharacter(typed.value.toLong())) typed.value.toLong() else plain)
+        if (pressed) numpadHeld[code] = key
+        key
+    }
+
     private fun key(event: XEvent, pressed: Boolean) = memScoped {
-        val key = keyOfKeysym(XLookupKeysym(event.xkey.ptr, 0).toLong())
+        val key = keyOf(event, pressed)
         var codePoint = 0
         if (pressed) {
             val buffer = allocArray<ByteVar>(32)
@@ -413,7 +441,7 @@ internal class X11SystemWindow(
         isShiftPressed = state and ShiftMask.toUInt() != 0u,
         isAltGraphPressed = state and X11.altGraphMask != 0u,
         isCapsLockOn = state and LockMask.toUInt() != 0u,
-        isNumLockOn = state and Mod2Mask.toUInt() != 0u,
+        isNumLockOn = state and X11.numLockMask != 0u,
     )
 
     private fun cursorShape(icon: PointerIcon): Int = when ((icon as? SystemPointerIcon)?.name) {

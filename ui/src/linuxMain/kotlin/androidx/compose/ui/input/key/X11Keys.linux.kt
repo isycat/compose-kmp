@@ -1,7 +1,7 @@
 package androidx.compose.ui.input.key
 
 /**
- * The key an X11 key event names by its unshifted keysym (XLookupKeysym, index 0), as one of Compose's [Key] values
+ * The key an X11 key event names by its keysym (the unshifted one, or the numpad's digit it types), as one of Compose's [Key] values
  * (their numbers are Compose's own macOS ones, Key.macos.kt, which every native desktop shares).
  */
 internal fun keyOfKeysym(keysym: Long): Key {
@@ -15,6 +15,12 @@ internal fun keyOfKeysym(keysym: Long): Key {
         else -> KEYSYMS[s] ?: Key.Unknown
     }
 }
+
+/** Whether [keysym] is what a key of the numpad's digits is without Num Lock: KP_Home to KP_Delete. */
+internal fun isNumpadNavigation(keysym: Long): Boolean = keysym in 0xff95L..0xff9fL
+
+/** Whether [keysym] is what such a key types: KP_0 to KP_9, KP_Decimal or KP_Separator. */
+internal fun isNumpadCharacter(keysym: Long): Boolean = keysym in 0xffb0L..0xffb9L || keysym == 0xffaeL || keysym == 0xffacL
 
 private val KEYSYMS: Map<Int, Key> = mapOf(
     0xff08 to Key.Backspace,
@@ -56,8 +62,10 @@ private val KEYSYMS: Map<Int, Key> = mapOf(
     0x2e to Key.Period,
     0x2f to Key.Slash,
     0xffaa to Key.NumPadMultiply, 0xffab to Key.NumPadAdd, 0xffad to Key.NumPadSubtract,
-    0xffae to Key.NumPadDot, 0xffaf to Key.NumPadDivide, 0xff8d to Key.NumPadEnter,
+    0xffae to Key.NumPadDot, 0xffac to Key.NumPadComma, 0xffaf to Key.NumPadDivide, 0xff8d to Key.NumPadEnter,
     0xff95 to Key.NumPadMoveHome, 0xff96 to Key.NumPadDirectionLeft, 0xff97 to Key.NumPadDirectionUp,
     0xff98 to Key.NumPadDirectionRight, 0xff99 to Key.NumPadDirectionDown, 0xff9a to Key.NumPadPageUp,
-    0xff9b to Key.NumPadPageDown, 0xff9c to Key.NumPadMoveEnd, 0xff9e to Key.NumPadInsert, 0xff9f to Key.NumPadDelete,
+    0xff9b to Key.NumPadPageDown, 0xff9c to Key.NumPadMoveEnd,
+    0xff9d to Key.Clear, // KP_Begin: numpad 5 without Num Lock, as Windows names it
+    0xff9e to Key.NumPadInsert, 0xff9f to Key.NumPadDelete,
 )
