@@ -395,6 +395,8 @@ internal class X11SystemWindow(
         "crosshair" -> XC_crosshair
         "ew-resize" -> XC_sb_h_double_arrow
         "ns-resize" -> XC_sb_v_double_arrow
+        "nwse-resize" -> XC_bottom_right_corner
+        "nesw-resize" -> XC_bottom_left_corner
         else -> XC_left_ptr
     }
 
