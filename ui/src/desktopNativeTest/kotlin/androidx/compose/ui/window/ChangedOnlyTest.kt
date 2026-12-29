@@ -267,6 +267,32 @@ class ChangedOnlyTest {
     }
 
     @Test
+    fun whatIsMadeAnewAlikeAtEachDrawIsNotDrawnAgain() {
+        val still = listOf<Pair<String, DrawScope.() -> Unit>>(
+            "tint" to { drawImage(picture, Offset(200f, 20f), colorFilter = ColorFilter.tint(Color.Red)) },
+            "lighting" to { drawImage(picture, Offset(200f, 20f), colorFilter = ColorFilter.lighting(Color.Red, Color.Blue)) },
+            "matrix" to { drawImage(picture, Offset(200f, 20f), colorFilter = ColorFilter.colorMatrix(androidx.compose.ui.graphics.ColorMatrix().apply { setToSaturation(0.3f) })) },
+            "linear" to { drawRect(Brush.linearGradient(listOf(Color.Red, Color.Blue)), Offset(200f, 20f), Size(50f, 50f)) },
+            "radial" to { drawRect(Brush.radialGradient(0.2f to Color.Red, 1f to Color.Blue, center = Offset(220f, 40f), radius = 30f), Offset(200f, 20f), Size(50f, 50f)) },
+            "sweep" to { drawRect(Brush.sweepGradient(listOf(Color.Red, Color.Blue), Offset(220f, 40f)), Offset(200f, 20f), Size(50f, 50f)) },
+            "dash" to { drawLine(Color.Red, Offset(200f, 20f), Offset(260f, 50f), 3f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(5f, 3f), 1f)) },
+            "corner" to { drawRect(Color.Red, Offset(200f, 20f), Size(50f, 50f), style = Stroke(2f, pathEffect = PathEffect.cornerPathEffect(6f))) },
+        )
+        for ((what, draws) in still) {
+            var at by mutableStateOf(20f)
+            // Both in one layer: that is drawn anew whole as the square moves.
+            window({ Layout({}, Modifier.drawBehind { draws(); drawRect(Color.White, Offset(at, 150f), Size(10f, 10f)) }) { _, _ -> layout(WIDTH, HEIGHT) {} } }) {
+                check("$what at first")
+                at = 60f
+                val areas = draw()
+                // So near that the square's two places are drawn as one.
+                assertEquals(listOf(IntRect(18, 148, 72, 162)), areas, what)
+                check("$what after", areas)
+            }
+        }
+    }
+
+    @Test
     fun contentThatTellsWhatChangedIsDrawnThereAlone() {
         val top = Box(-1).apply { width = WIDTH; height = HEIGHT }
         val box = Box(0).apply { x = 100; y = 50; width = 60; height = 40; kind = 15 }

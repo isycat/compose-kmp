@@ -135,6 +135,17 @@ import androidx.compose.ui.graphics.layersNote
 import androidx.compose.ui.graphics.BlendMode
 """),
     ),
+    "androidx/compose/ui/graphics/SkikoGraphics.nonAndroid.kt" to listOf(
+        Change("SkShader.makeLinearGradient(\n            from.x,\n            from.y,\n            to.x,\n            to.y,\n            colors.toSkiaGradient(\n                colorStops = colorStops,\n                tileMode = tileMode,\n            ),\n        ).asComposeShader()", "Alike.of(\"linear\", from, to, colors.toList(), colorStops?.toList(), tileMode) {\n            SkShader.makeLinearGradient(from.x, from.y, to.x, to.y, colors.toSkiaGradient(colorStops = colorStops, tileMode = tileMode))\n        }.asComposeShader()"),
+        Change("SkShader.makeRadialGradient(\n            center.x,\n            center.y,\n            radius,\n            colors.toSkiaGradient(\n                colorStops = colorStops,\n                tileMode = tileMode,\n            ),\n        ).asComposeShader()", "Alike.of(\"radial\", center, radius, colors.toList(), colorStops?.toList(), tileMode) {\n            SkShader.makeRadialGradient(center.x, center.y, radius, colors.toSkiaGradient(colorStops = colorStops, tileMode = tileMode))\n        }.asComposeShader()"),
+        Change("SkShader.makeSweepGradient(\n            center.x,\n            center.y,\n            colors.toSkiaGradient(colorStops = colorStops),\n        ).asComposeShader()", "Alike.of(\"sweep\", center, colors.toList(), colorStops?.toList()) {\n            SkShader.makeSweepGradient(center.x, center.y, colors.toSkiaGradient(colorStops = colorStops))\n        }.asComposeShader()"),
+        Change("MaskFilter.makeBlur(FilterBlurMode.NORMAL, BlurEffect.convertRadiusToSigma(radius))", "Alike.of(\"blur\", radius) { MaskFilter.makeBlur(FilterBlurMode.NORMAL, BlurEffect.convertRadiusToSigma(radius)) }"),
+        Change("SkColorFilter.makeBlend(color.toArgb(), blendMode.toSkia()) ?: PassThroughColorFilter", "Alike.of(\"tint\", color.toArgb(), blendMode) { SkColorFilter.makeBlend(color.toArgb(), blendMode.toSkia()) ?: PassThroughColorFilter }"),
+        Change("SkColorFilter.makeMatrix(SkColorMatrix(remappedValues))", "Alike.of(\"matrix\", remappedValues.toList()) { SkColorFilter.makeMatrix(SkColorMatrix(remappedValues)) }"),
+        Change("SkColorFilter.makeLighting(multiply.toArgb(), add.toArgb())", "Alike.of(\"lighting\", multiply.toArgb(), add.toArgb()) { SkColorFilter.makeLighting(multiply.toArgb(), add.toArgb()) }"),
+        Change("SkPathEffect.makeCorner(radius)", "Alike.of(\"corner\", radius) { SkPathEffect.makeCorner(radius) }"),
+        Change("SkPathEffect.makeDash(intervals, phase)", "Alike.of(\"dash\", intervals.toList(), phase) { SkPathEffect.makeDash(intervals, phase) }"),
+    ),
     "androidx/compose/ui/graphics/SkiaGraphicsContext.nonAndroid.kt" to listOf(
         Change("    private val renderNodeContext = ", "    private val light = Light()\n    private val renderNodeContext = "),
         Change("        super.setLightingInfo(centerX,", "        light.set(centerX, centerY, centerZ, radius)\n        super.setLightingInfo(centerX,"),
