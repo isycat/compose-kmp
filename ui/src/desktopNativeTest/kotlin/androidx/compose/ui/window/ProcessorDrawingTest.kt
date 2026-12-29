@@ -1,19 +1,25 @@
 package androidx.compose.ui.window
 
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.unit.IntRect
 import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.concurrent.atomics.incrementAndFetch
+import kotlin.math.abs
 import kotlin.test.Test
-import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 import kotlinx.cinterop.ByteVar
+import kotlinx.cinterop.CPointer
+import kotlinx.cinterop.UByteVar
 import kotlinx.cinterop.allocArray
 import kotlinx.cinterop.free
 import kotlinx.cinterop.nativeHeap
+import kotlinx.cinterop.plus
 import kotlinx.cinterop.readBytes
+import kotlinx.cinterop.reinterpret
+import org.jetbrains.skia.Bitmap
 import org.jetbrains.skia.Canvas
 import org.jetbrains.skia.Paint
 import org.jetbrains.skia.Path
@@ -28,8 +34,9 @@ internal class TestPixels(override val width: Int, override val height: Int) : W
     override val address = memory.rawValue
     override val rowBytes = width * 4
     val shown = ArrayList<IntRect>()
-    override fun show(area: IntRect) { shown += area }
+    override fun show(areas: List<IntRect>) { shown += areas }
     override fun close() = nativeHeap.free(memory)
+    fun row(y: Int): CPointer<UByteVar> = (memory + y * rowBytes)!!.reinterpret()
     fun read(): ByteArray = memory.readBytes(width * height * 4)
 }
 
@@ -38,36 +45,19 @@ internal class TestPixels(override val width: Int, override val height: Int) : W
 class ProcessorDrawingTest {
     @Test
     fun stripsDrawnApartMakeTheSamePicture() {
-        val width = 700
-        val height = 500
-        fun drawn(draw: ProcessorDrawing.() -> Unit): ByteArray {
-            val pixels = TestPixels(width, height)
-            val drawing = ProcessorDrawing(pixels)
-            try {
-                drawing.draw()
-                return pixels.read()
-            } finally {
-                drawing.close()
-            }
-        }
-        val whole = IntRect(0, 0, width, height)
-        val shared = drawn { draw(whole, ::scene) }
-        val alone = drawn { for (y in 0 until height step 20) draw(IntRect(0, y, width, y + 20), ::scene) }
-        assertTrue(shared.any { it != 0.toByte() })
-        assertContentEquals(alone, shared)
-    }
-
-    @Test
-    fun nothingOutsideTheAreaIsDrawn() {
-        val pixels = TestPixels(300, 300)
+        val pixels = TestPixels(700, 500)
         val drawing = ProcessorDrawing(pixels)
-        drawing.draw(IntRect(0, 0, 300, 300)) { it.clear(0) }
-        drawing.draw(IntRect(20, 30, 280, 270)) { it.clear(-1) }
-        val read = pixels.read()
-        for (y in 0 until 300) for (x in 0 until 300) {
-            assertEquals(if (x in 20 until 280 && y in 30 until 270) -1 else 0, read[(y * 300 + x) * 4].toInt(), "$x, $y")
-        }
+        assertEquals(listOf(IntRect(0, 0, 700, 500)), drawing.draw { scene(it.nativeCanvas) })
+        val shared = pixels.read()
         drawing.close()
+        val alone = Bitmap().apply { allocN32Pixels(700, 500) }
+        scene(Canvas(alone))
+        assertTrue(shared.any { it != 0.toByte() })
+        // Skia cuts a curve where the clip does, and reckons its soft edge a little otherwise there.
+        val whole = alone.readPixels()!!
+        val wrong = whole.indices.count { abs((whole[it].toInt() and 255) - (shared[it].toInt() and 255)) > 40 }
+        assertEquals(0, wrong)
+        alone.close()
     }
 
     @Test

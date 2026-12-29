@@ -1,5 +1,8 @@
 package androidx.compose.ui.window
 
+import androidx.compose.ui.InternalComposeUiApi
+import androidx.compose.ui.graphics.Canvas as ComposeCanvas
+import androidx.compose.ui.graphics.DrawnPicture
 import androidx.compose.ui.unit.IntRect
 import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
@@ -12,6 +15,7 @@ import org.jetbrains.skia.ColorAlphaType
 import org.jetbrains.skia.ColorSpace
 import org.jetbrains.skia.ColorType
 import org.jetbrains.skia.ImageInfo
+import org.jetbrains.skia.Picture
 import org.jetbrains.skia.PictureRecorder
 import org.jetbrains.skia.Rect
 import org.jetbrains.skia.Surface
@@ -27,13 +31,17 @@ internal interface WindowPixels {
     val width: Int
     val height: Int
 
-    /** Shows [area] of the picture on the window. The memory may be written again once this returns. */
-    fun show(area: IntRect)
+    /** Shows [areas] of the picture on the window. The memory may be written again once this returns. */
+    fun show(areas: List<IntRect>)
 
     fun close()
 }
 
-/** Draws into [pixels] by the processor. On the main thread, which others help ([Hands]). */
+/**
+ * Draws a window's pictures into [pixels] by the processor, each time only what changed since the last. On the main thread,
+ * which others help ([Hands]).
+ */
+@OptIn(InternalComposeUiApi::class)
 internal class ProcessorDrawing(val pixels: WindowPixels) {
     // Each hand has a canvas of its own on the whole picture, and draws only its strip of it. Skia's shadows depend on
     // where on the canvas they fall, so a canvas on the strip alone, moved to it, would draw them otherwise.
@@ -42,33 +50,55 @@ internal class ProcessorDrawing(val pixels: WindowPixels) {
         Surface.makeRasterDirect(info, pixels.address, pixels.rowBytes)
     }
 
-    /** Has [draw] draw the picture's [area], and nothing outside it. */
-    fun draw(area: IntRect, draw: (Canvas) -> Unit) {
-        if (surfaces.size == 1 || area.width.toLong() * area.height < WORTH_SHARING) return surfaces[0].canvas.within(area, draw)
+    /** What [pixels] shows; null before there is anything. */
+    private var picture: DrawnPicture? = null
+
+    /**
+     * Has [draw] draw the window's picture, and brings [pixels] to it: what of it may look otherwise than the picture before,
+     * and nothing else, is drawn. Those areas.
+     */
+    fun draw(draw: (ComposeCanvas) -> Unit): List<IntRect> {
         val recorder = PictureRecorder()
         try {
-            draw(recorder.beginRecording(Rect(0f, 0f, pixels.width.toFloat(), pixels.height.toFloat())))
-            val picture = recorder.finishRecordingAsPicture()
+            val canvas = recorder.beginRecording(Rect(0f, 0f, pixels.width.toFloat(), pixels.height.toFloat()))
+            val now = DrawnPicture.of(canvas, draw)
+            val drawing = recorder.finishRecordingAsPicture()
             try {
-                // More strips than hands, as some take far longer than others.
-                val strip = (area.height / (surfaces.size * 4)).coerceAtLeast(LEAST_ROWS)
-                Hands.each((area.height + strip - 1) / strip) { hand, i ->
-                    val top = area.top + i * strip
-                    surfaces[hand].canvas.within(IntRect(area.left, top, area.right, minOf(top + strip, area.bottom))) { it.drawPicture(picture) }
-                }
+                val areas = picture?.let { now.changedSince(it, pixels.width, pixels.height) } ?: listOf(IntRect(0, 0, pixels.width, pixels.height))
+                // Until it is all drawn, the pixels are no picture's.
+                picture = null
+                play(drawing, areas)
+                picture = now
+                return areas
             } finally {
-                picture.close()
+                drawing.close()
             }
         } finally {
             recorder.close()
         }
     }
 
-    private fun Canvas.within(area: IntRect, draw: (Canvas) -> Unit) {
+    /** Draws [picture]'s [areas], which do not overlap, shared out among the hands where they are worth it. */
+    private fun play(picture: Picture, areas: List<IntRect>) {
+        val size = areas.sumOf { it.width.toLong() * it.height }
+        if (surfaces.size == 1 || size < WORTH_SHARING) {
+            for (area in areas) surfaces[0].canvas.play(picture, area)
+            return
+        }
+        // More strips than hands, as some take far longer than others.
+        val strip = (areas.sumOf { it.height } / (surfaces.size * 4)).coerceAtLeast(LEAST_ROWS)
+        val strips = areas.flatMap { area ->
+            (area.top until area.bottom step strip).map { IntRect(area.left, it, area.right, minOf(it + strip, area.bottom)) }
+        }
+        Hands.each(strips.size) { hand, i -> surfaces[hand].canvas.play(picture, strips[i]) }
+    }
+
+    private fun Canvas.play(picture: Picture, area: IntRect) {
         val before = save()
         try {
             clipRect(Rect(area.left.toFloat(), area.top.toFloat(), area.right.toFloat(), area.bottom.toFloat()))
-            draw(this)
+            clear(0)
+            drawPicture(picture)
         } finally {
             restoreToCount(before)
         }
@@ -80,7 +110,7 @@ internal class ProcessorDrawing(val pixels: WindowPixels) {
     }
 
     private companion object {
-        /** Pixels from which on the threads' help outweighs recording the picture and handing it to them. */
+        /** Pixels from which on the threads' help outweighs handing it to them. */
         const val WORTH_SHARING = 128L * 128
 
         const val LEAST_ROWS = 16

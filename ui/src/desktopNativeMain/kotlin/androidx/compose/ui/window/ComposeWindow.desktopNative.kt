@@ -13,6 +13,7 @@ import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.graphics.asComposeCanvas
+import androidx.compose.ui.graphics.notesDrawn
 import androidx.compose.ui.input.key.InternalKeyEvent
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
@@ -414,8 +415,9 @@ internal class ComposeNativeWindow(
     private var surface: Surface? = null
     private var target: BackendRenderTarget? = null
 
-    /** The window's picture where the processor draws it. */
+    /** The window's picture where the processor draws it; [unseen] where the window has lost what it showed of it. */
     private var picture: ProcessorDrawing? = null
+    private var unseen = false
     private val start = TimeSource.Monotonic.markNow()
 
     init {
@@ -450,7 +452,7 @@ internal class ComposeNativeWindow(
         surface?.close()
         target?.close()
         context?.close()
-        picture?.close()
+        closePicture()
         system.destroy()
     }
 
@@ -505,16 +507,27 @@ internal class ComposeNativeWindow(
     }
 
     private fun drawByProcessor() {
-        val picture = picture ?: ProcessorDrawing(system.pixels(width, height)).also { picture = it }
-        val whole = IntRect(0, 0, picture.pixels.width, picture.pixels.height)
-        picture.draw(whole, ::draw)
-        picture.pixels.show(whole)
+        val picture = picture ?: ProcessorDrawing(system.pixels(width, height)).also {
+            picture = it
+            unseen = true
+            notesDrawn = true
+        }
+        val changed = picture.draw(scene::draw)
+        if (unseen) picture.pixels.show(listOf(IntRect(0, 0, picture.pixels.width, picture.pixels.height)))
+        else if (changed.isNotEmpty()) picture.pixels.show(changed)
+        unseen = false
+    }
+
+    private fun closePicture() {
+        picture?.close()
+        picture = null
+        notesDrawn = nativeWindows.any { it.picture != null }
     }
 
     private fun drawByOpenGl() {
         val context = context ?: DirectContext.makeGL().also {
             context = it
-            picture?.close(); picture = null
+            closePicture()
             system.swapsAtOnce()
         }
         val surface = surface ?: run {
@@ -538,6 +551,7 @@ internal class ComposeNativeWindow(
 
     /** The window's content was lost: it draws again. */
     fun exposed() {
+        unseen = true
         frames.lost()
     }
 
@@ -553,7 +567,7 @@ internal class ComposeNativeWindow(
         height = h
         surface?.close(); surface = null
         target?.close(); target = null
-        picture?.close(); picture = null
+        closePicture()
         scene.size = IntSize(w, h)
         frames.lost()
     }

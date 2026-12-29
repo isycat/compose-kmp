@@ -538,9 +538,9 @@ internal class Win32SystemWindow(
             SelectObject(memory, bitmap)
         }
 
-        override fun show(area: IntRect) {
+        override fun show(areas: List<IntRect>) {
             val screen = GetDCEx(hwnd, null, DCX_CACHE.toUInt()) ?: error("GetDCEx failed: ${GetLastError()}")
-            BitBlt(screen, area.left, area.top, area.width, area.height, memory, area.left, area.top, SRCCOPY)
+            for (area in areas) BitBlt(screen, area.left, area.top, area.width, area.height, memory, area.left, area.top, SRCCOPY)
             // Copied before the processor writes the bitmap again.
             GdiFlush()
             ReleaseDC(hwnd, screen)

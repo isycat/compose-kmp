@@ -27,8 +27,10 @@ internal class X11Pixels(
     override val address = checkNotNull(pixels.image?.pointed?.data).rawValue
     override val rowBytes = pixels.image!!.pointed.bytes_per_line
 
-    override fun show(area: IntRect) =
-        window_pixels_show(display, pixels.ptr, window, gc, area.left, area.top, area.width.toUInt(), area.height.toUInt())
+    override fun show(areas: List<IntRect>) {
+        for (area in areas) window_pixels_show(display, pixels.ptr, window, gc, area.left, area.top, area.width.toUInt(), area.height.toUInt())
+        window_pixels_shown(display, pixels.ptr)
+    }
 
     override fun close() {
         window_pixels_close(display, pixels.ptr)

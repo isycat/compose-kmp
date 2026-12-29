@@ -48,6 +48,9 @@ tasks.register<GitSources>("skikoSources") {
     target = layout.buildDirectory.dir("skiko-sources")
 }
 
+/** [to] in the place of [from] in a file of upstream's, where that stands [times] times: any other number ends the build, as after an update of Compose. */
+class Change(val from: String, val to: String, val times: Int = 1)
+
 class Module(
     val upstream: String,
     val api: List<String> = emptyList(),
@@ -55,6 +58,8 @@ class Module(
     val optIns: List<String> = emptyList(),
     val sharedFromMacos: List<String> = emptyList(),
     val replaced: Map<String, List<String>> = emptyMap(),
+    /** Upstream's files that are taken with changes: of each, by its path, what stands in it and what comes there. */
+    val changed: Map<String, List<Change>> = emptyMap(),
     /** Whether src/desktopNativeMain has an API of its own (`Window`), and not only what upstream expects of a system. */
     val desktopApi: Boolean = false,
 )
@@ -68,6 +73,83 @@ val annotationInternal = "org.jetbrains.compose.annotation-internal:annotation:1
 val atomicfu = "org.jetbrains.kotlinx:atomicfu:0.28.0"
 val coroutines = "org.jetbrains.kotlinx:kotlinx-coroutines-core:1.9.0"
 val skiko = ":skiko"
+
+/**
+ * What a window drawn by the processor needs of Compose's layers and texts: that they note what they draw (ui-skiko's
+ * Drawn.kt), so that only what changed is drawn again.
+ */
+val drawnNotes = mapOf(
+    "androidx/compose/ui/graphics/layer/SkikoGraphicsLayer.nonAndroid.kt" to listOf(
+        Change("    renderNode: RenderNode,\n)", "    renderNode: RenderNode,\n    private val light: Light,\n)"),
+        Change("    private val canvasHolder : SkiaCanvasHolder = SkiaCanvasHolder()\n", """    private val canvasHolder : SkiaCanvasHolder = SkiaCanvasHolder()
+
+    internal val id = Ids.next()
+
+    // How the layer looks, what is drawn in it, and both together with its layers' as last asked for ([state]).
+    private var look: Look? = null
+    private var drawn = Drawn.BLIND
+    private var state: LayerState? = null
+
+    /** The layer as it is now: the same object until something in it changes. */
+    internal fun state(): LayerState {
+        val look = look?.takeIf { it.light == light.version } ?: look().also { look = it }
+        val before = state?.takeIf { it.drawn === drawn && !drawn.blind }
+        val layers = LayerState.of(drawn, before?.layers)
+        if (before != null && before.look === look && before.layers === layers) return before
+        return LayerState(look, drawn, layers).also { state = it }
+    }
+
+    private fun look(): Look {
+        val pivot = if (pivotOffset.isUnspecified) Offset(size.width / 2f, size.height / 2f) else pivotOffset
+        val outline = LayerState.area(cachedOutline, outsetLeft.toFloat(), outsetTop.toFloat())
+        val paint = cachedLayerPaint
+        return Look(
+            place = if (rotationX != 0f || rotationY != 0f) null
+                else LayerState.place(topLeft, outsetLeft, outsetTop, pivot + outsetOffset(), scaleX, scaleY, rotationZ, translationX, translationY),
+            clip = if (cachedClip && cachedOutline != null) outline else Area.EVERYWHERE,
+            shadow = if (shadowElevation > 0f && cachedOutline != null) outline.outset(light.reach(shadowElevation)) else Area.EMPTY,
+            filter = paint?.takeIf { renderEffect != null },
+            everywhere = paint != null && !DrawnNotes.leavesRest(paint.blendMode),
+            light = light.version,
+        )
+    }
+"""),
+        Change("        set(value) {\n            field = value\n", "        set(value) {\n            if (field != value) look = null\n            field = value\n", times = 17),
+        Change("        cachedOutline = outline\n", "        look = null\n        cachedOutline = outline\n"),
+        Change("        this.topLeft = topLeft\n", "        if (this.topLeft != topLeft || this.size != size) look = null\n        this.topLeft = topLeft\n"),
+        Change("            outsetLeft = left\n", "            look = null\n            outsetLeft = left\n"),
+        Change("        val recordingCanvas = renderNode.beginRecording()\n", "        val recordingCanvas = renderNode.beginRecording()\n        val notes = if (notesDrawn) DrawnNotes() else null\n        val around = DrawnNotes.current\n        DrawnNotes.current = notes\n        canvasHolder.skiaBackedCanvas.notes = notes\n"),
+        Change("            renderNode.endRecording()\n", "            renderNode.endRecording()\n            canvasHolder.skiaBackedCanvas.notes = null\n            DrawnNotes.current = around\n            drawn = notes?.done() ?: Drawn.BLIND\n"),
+        Change("        renderNode?.drawInto(canvas.skiaCanvas)\n", """        if (canvas is SkiaBackedCanvas) {
+            val notes = canvas.notes
+            if (notes != null) notes.layer(this) else DrawnNotes.current?.blind()
+            renderNode?.drawInto(canvas.internalSkiaCanvas)
+        } else renderNode?.drawInto(canvas.skiaCanvas)
+"""),
+        Change("import androidx.compose.ui.graphics.BlendMode\n", """import androidx.compose.ui.graphics.Area
+import androidx.compose.ui.graphics.Drawn
+import androidx.compose.ui.graphics.DrawnNotes
+import androidx.compose.ui.graphics.Ids
+import androidx.compose.ui.graphics.SkiaBackedCanvas
+import androidx.compose.ui.graphics.notesDrawn
+import androidx.compose.ui.graphics.BlendMode
+"""),
+    ),
+    "androidx/compose/ui/graphics/SkiaGraphicsContext.nonAndroid.kt" to listOf(
+        Change("    private val renderNodeContext = ", "    private val light = Light()\n    private val renderNodeContext = "),
+        Change("        super.setLightingInfo(centerX,", "        light.set(centerX, centerY, centerZ, radius)\n        super.setLightingInfo(centerX,"),
+        Change("SkikoGraphicsLayer(renderNode)", "SkikoGraphicsLayer(renderNode, light)"),
+        Change("import androidx.compose.ui.graphics.layer.SkikoGraphicsLayer\n", "import androidx.compose.ui.graphics.layer.Light\nimport androidx.compose.ui.graphics.layer.SkikoGraphicsLayer\n"),
+    ),
+    "androidx/compose/ui/text/SkikoParagraph.nonAndroid.kt" to listOf(
+        Change("        paragraph.paint(canvas.skiaCanvas, 0.0f, 0.0f)\n", "        canvas.drawText(paragraph, layouter.ink)\n", times = 3),
+        Change("import androidx.compose.ui.graphics.skiaCanvas\n", "import androidx.compose.ui.graphics.drawText\n"),
+    ),
+    "androidx/compose/ui/text/platform/ParagraphLayouter.nonAndroid.kt" to listOf(
+        Change("    private var width: Float = Float.NaN\n", "    private var width: Float = Float.NaN\n\n    /** A new one each time the paragraph changes. */\n    internal var ink = androidx.compose.ui.graphics.Ink()\n        private set\n"),
+        Change("paragraph.layout(width)\n", "paragraph.layout(width)\n            ink = androidx.compose.ui.graphics.Ink()\n", times = 2),
+    ),
+)
 
 val modules = mapOf(
     "ui-util" to Module("compose/ui/ui-util", implementation = listOf(collection, runtime, atomicfu), desktopApi = true),
@@ -89,7 +171,11 @@ val modules = mapOf(
     "ui-skiko" to Module(
         "compose/ui/ui-skiko", api = listOf(":ui-graphics", ":ui-text", skiko),
         implementation = listOf(runtime, ":ui-util", atomicfu),
-        replaced = mapOf("nativeMain" to listOf("androidx/compose/ui/text/platform/NativeFont.native.kt")),
+        replaced = mapOf(
+            "nativeMain" to listOf("androidx/compose/ui/text/platform/NativeFont.native.kt"),
+            "nonAndroidMain" to listOf("androidx/compose/ui/graphics/SkiaBackedCanvas.nonAndroid.kt"),
+        ),
+        changed = drawnNotes,
     ),
     "ui-backhandler" to Module(
         "compose/ui/ui-backhandler", api = listOf(runtime, ":ui-util"),
@@ -224,6 +310,29 @@ subprojects {
         includeEmptyDirs = false
         into(layout.buildDirectory.dir("shared-from-macos"))
     }
+    val changedSources = tasks.register("changedSources") {
+        description = "Compose's own files that this build takes with changes."
+        dependsOn(composeSources)
+        val changes = module.changed
+        val from = upstream
+        val into = layout.buildDirectory.dir("changed-sources")
+        inputs.property("changes", changes.mapValues { (_, all) -> all.map { listOf(it.from, it.to, it.times.toString()) } })
+        inputs.dir(from.map { it.dir("nonAndroidMain/kotlin") }).optional()
+        outputs.dir(into)
+        doLast {
+            into.get().asFile.deleteRecursively()
+            for ((path, all) in changes) {
+                var text = from.get().file("nonAndroidMain/kotlin/$path").asFile.readText().replace("\r\n", "\n")
+                for (change in all) {
+                    val times = text.windowed(change.from.length).count { it == change.from }
+                    check(times == change.times) { "$path has this $times times, not ${change.times}:\n${change.from}" }
+                    text = text.replace(change.from, change.to)
+                }
+                // Under a name of its own, as the file it takes the place of is left out by its path.
+                into.get().file(path.removeSuffix(".kt") + ".changed.kt").asFile.apply { parentFile.mkdirs() }.writeText(text)
+            }
+        }
+    }
     configure<KotlinMultiplatformExtension> {
         for ((target, system) in listOf(linuxX64() to "linux", mingwX64() to "mingw")) target.apply {
             val defs = project.file("src/nativeInterop/cinterop/$system").listFiles { f -> f.extension == "def" }.orEmpty()
@@ -265,7 +374,9 @@ subprojects {
             }
             if (set == "desktopNativeMain" && module.sharedFromMacos.isNotEmpty()) kotlin.srcDir(sharedFromMacos)
             if (set == "nonAndroidMain") kotlin.srcDir(upstream.map { it.dir("jbMain/kotlin") })
-            module.replaced[set]?.let { files -> kotlin.exclude { it.path in files } }
+            val left = module.replaced[set].orEmpty() + if (set == "nonAndroidMain") module.changed.keys else emptySet()
+            if (left.isNotEmpty()) kotlin.exclude { it.path in left }
+            if (set == "nonAndroidMain" && module.changed.isNotEmpty()) kotlin.srcDir(changedSources)
             languageSettings {
                 optIn("kotlin.RequiresOptIn")
                 optIn("kotlinx.cinterop.ExperimentalForeignApi")

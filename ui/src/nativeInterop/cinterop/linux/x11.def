@@ -70,14 +70,13 @@ static Bool window_pixels_fit(struct window_pixels *pixels) {
 }
 
 static void window_pixels_show(Display *display, struct window_pixels *pixels, Drawable window, GC gc, int x, int y, unsigned int width, unsigned int height) {
-    if (pixels->shared) {
-        XShmPutImage(display, window, gc, pixels->image, x, y, x, y, width, height, False);
-        // The server reads the memory when it comes to it: waited for, as the next frame is written there.
-        XSync(display, False);
-    } else {
-        XPutImage(display, window, gc, pixels->image, x, y, x, y, width, height);
-        XFlush(display);
-    }
+    if (pixels->shared) XShmPutImage(display, window, gc, pixels->image, x, y, x, y, width, height, False);
+    else XPutImage(display, window, gc, pixels->image, x, y, x, y, width, height);
+}
+
+// The server reads shared memory when it comes to it: waited for, as the next frame is written there.
+static void window_pixels_shown(Display *display, struct window_pixels *pixels) {
+    if (pixels->shared) XSync(display, False); else XFlush(display);
 }
 
 static void window_pixels_close(Display *display, struct window_pixels *pixels) {
