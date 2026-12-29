@@ -3,6 +3,7 @@ package androidx.compose.ui.window
 import androidx.compose.ui.InternalComposeUiApi
 import androidx.compose.ui.graphics.Canvas as ComposeCanvas
 import androidx.compose.ui.graphics.DrawnPicture
+import androidx.compose.ui.graphics.drawnPicture
 import androidx.compose.ui.unit.IntRect
 import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
@@ -61,7 +62,7 @@ internal class ProcessorDrawing(val pixels: WindowPixels) {
         val recorder = PictureRecorder()
         try {
             val canvas = recorder.beginRecording(Rect(0f, 0f, pixels.width.toFloat(), pixels.height.toFloat()))
-            val now = DrawnPicture.of(canvas, draw)
+            val now = drawnPicture(canvas, draw)
             val drawing = recorder.finishRecordingAsPicture()
             try {
                 val areas = picture?.let { now.changedSince(it, pixels.width, pixels.height) } ?: listOf(IntRect(0, 0, pixels.width, pixels.height))

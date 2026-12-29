@@ -31,8 +31,7 @@ import org.jetbrains.skiko.InternalSkikoApi
 // What the notes cannot tell (someone drew on Skia's canvas itself) counts as covering all that its layer can.
 
 /** Whether layers note what they draw. Set once a window needs it; a layer drawn before counts as all changed until it is drawn anew. */
-@InternalComposeUiApi
-var notesDrawn: Boolean = false
+internal var layersNote: Boolean = false
 
 /** An affine transform: x' = a x + c y + e, y' = b x + d y + f. */
 internal class Place(val a: Float, val b: Float, val c: Float, val d: Float, val e: Float, val f: Float) {
@@ -99,11 +98,11 @@ internal class Piece(
     val key: Long,
     /** What it covers, in its layer; of a layer, what is not clipped away. */
     val area: Area,
-    /** The layer it draws, or the content that tells what of it changed ([ChangingContent]). */
+    /** The layer it draws, or the content that tells what of it changed ([Telling]). */
     val of: Any? = null,
     /** Where that stands; null where the notes cannot tell. */
     val place: Place? = null,
-    /** Which state of [ChangingContent] it shows. */
+    /** Which state of [Telling] it shows. */
     val version: Long = 0,
 )
 
@@ -219,7 +218,7 @@ internal class DrawnNotes {
     }
 
     /** [content] shown at [area]. */
-    fun changing(content: ChangingContent, area: Area, key: Long) {
+    fun changing(content: Telling, area: Area, key: Long) {
         pieces += Piece(key(5).with(content.id).with(key), standing(area).and(state.clip), content, state.place.takeIf { state.flat }, content.version)
     }
 
@@ -303,22 +302,19 @@ internal expect fun Any.identity(): Long
 /** Where Skia's object is in memory. */
 internal expect fun Native.address(): Long
 
-/**
- * Content drawn as one piece that changes a part of itself at a time, and says which: a canvas of its own that a window
- * then draws again there alone. Drawn with [drawChanging]; without a word from it, it counts as changed as a whole.
- */
-class ChangingContent {
-    internal val id = Ids.next()
+/** Content that tells what of it changed, as Changes asks (ChangingContent is what others see of it). */
+internal class Telling {
+    val id = Ids.next()
 
     /** Counts what [changed] was told. */
-    internal var version = 0L
+    var version = 0L
         private set
     private val areas = ArrayDeque<Area>()
     private var key: Any? = null
     private var look = 0L
 
     /** A number for the look that [key] gives, another whenever that is another. */
-    internal fun look(key: Any?): Long {
+    fun look(key: Any?): Long {
         if (key != this.key) {
             this.key = key
             look = Ids.next()
@@ -326,22 +322,14 @@ class ChangingContent {
         return look
     }
 
-    /** [area] looks otherwise from now on, in the coordinates it is drawn in. The content is to be drawn again, as any that changes (invalidateDraw). */
-    fun changed(area: Rect) {
+    fun changed(area: Area) {
         version++
-        areas += Area.of(area.left, area.top, area.right, area.bottom)
-        if (areas.size > KEPT) areas.removeFirst()
-    }
-
-    /** All of it looks otherwise. */
-    fun changed() {
-        version++
-        areas += Area.EVERYWHERE
+        areas += area
         if (areas.size > KEPT) areas.removeFirst()
     }
 
     /** What changed after [version], everything where that is too long ago to know. */
-    internal fun since(version: Long): Area {
+    fun since(version: Long): Area {
         val changes = this.version - version
         if (changes < 0 || changes > areas.size) return Area.EVERYWHERE
         var all = Area.EMPTY
@@ -351,59 +339,6 @@ class ChangingContent {
 
     private companion object {
         const val KEPT = 64
-    }
-}
-
-/**
- * Draws [content] with [draw], which draws inside [bounds] only, and the same at each version of [content]: whatever it
- * draws on [Canvas] or Skia's own canvas, the window draws again no more than [content] said has changed.
- * [key] is of all else its look depends on; where that is another, all of it counts as changed.
- */
-fun Canvas.drawChanging(content: ChangingContent, bounds: Rect, key: Any? = null, draw: (Canvas) -> Unit) {
-    val canvas = this as? SkiaBackedCanvas ?: return draw(this)
-    val notes = canvas.notes
-    notes?.changing(content, Area.of(bounds.left, bounds.top, bounds.right, bounds.bottom), content.look(key))
-    canvas.notes = null
-    val current = DrawnNotes.current
-    DrawnNotes.current = null
-    save()
-    try {
-        // What it draws beyond its bounds would stay behind.
-        canvas.internalSkiaCanvas.clipRect(org.jetbrains.skia.Rect(bounds.left, bounds.top, bounds.right, bounds.bottom))
-        draw(this)
-    } finally {
-        restore()
-        canvas.notes = notes
-        DrawnNotes.current = current
-    }
-}
-
-/** A window's picture as noted: what it drew outside its layers, and each layer as it was then. */
-@InternalComposeUiApi
-class DrawnPicture internal constructor(internal val drawn: Drawn, internal val layers: Array<LayerState?>) {
-    /**
-     * Where this may differ from [before], in a window [width] by [height]: nothing outside these areas does. They do not
-     * overlap.
-     */
-    fun changedSince(before: DrawnPicture, width: Int, height: Int): List<IntRect> {
-        val window = Changes(width, height)
-        window.compare(before.drawn, before.layers, drawn, layers, Place.NONE, Area.EVERYWHERE) { Area.EVERYWHERE }
-        return window.areas
-    }
-
-    companion object {
-        /** Notes what [draw] draws on [canvas]. */
-        fun of(canvas: SkCanvas, draw: (Canvas) -> Unit): DrawnPicture {
-            val notes = DrawnNotes()
-            DrawnNotes.current = notes
-            try {
-                draw(SkiaBackedCanvas().apply { internalSkiaCanvas = canvas; this.notes = notes })
-            } finally {
-                DrawnNotes.current = null
-            }
-            val drawn = notes.done()
-            return DrawnPicture(drawn, LayerState.of(drawn))
-        }
     }
 }
 
@@ -478,7 +413,7 @@ internal class Changes(private val width: Int, private val height: Int) {
     private fun same(old: Piece, before: LayerState?, new: Piece, now: LayerState?, place: Place?, clip: Area) {
         val of = new.of ?: return
         val inside = if (place == null || new.place == null) null else place * new.place
-        if (of is ChangingContent) {
+        if (of is Telling) {
             if (new.version == old.version) return
             val changed = of.since(old.version)
             // Seen as it is now, which is no older than what is drawn.

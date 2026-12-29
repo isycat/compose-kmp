@@ -118,7 +118,7 @@ val drawnNotes = mapOf(
         Change("        cachedOutline = outline\n", "        look = null\n        cachedOutline = outline\n"),
         Change("        this.topLeft = topLeft\n", "        if (this.topLeft != topLeft || this.size != size) look = null\n        this.topLeft = topLeft\n"),
         Change("            outsetLeft = left\n", "            look = null\n            outsetLeft = left\n"),
-        Change("        val recordingCanvas = renderNode.beginRecording()\n", "        val recordingCanvas = renderNode.beginRecording()\n        val notes = if (notesDrawn) DrawnNotes() else null\n        val around = DrawnNotes.current\n        DrawnNotes.current = notes\n        canvasHolder.skiaBackedCanvas.notes = notes\n"),
+        Change("        val recordingCanvas = renderNode.beginRecording()\n", "        val recordingCanvas = renderNode.beginRecording()\n        val notes = if (layersNote) DrawnNotes() else null\n        val around = DrawnNotes.current\n        DrawnNotes.current = notes\n        canvasHolder.skiaBackedCanvas.notes = notes\n"),
         Change("            renderNode.endRecording()\n", "            renderNode.endRecording()\n            canvasHolder.skiaBackedCanvas.notes = null\n            DrawnNotes.current = around\n            drawn = notes?.done() ?: Drawn.BLIND\n"),
         Change("        renderNode?.drawInto(canvas.skiaCanvas)\n", """        if (canvas is SkiaBackedCanvas) {
             val notes = canvas.notes
@@ -131,7 +131,7 @@ import androidx.compose.ui.graphics.Drawn
 import androidx.compose.ui.graphics.DrawnNotes
 import androidx.compose.ui.graphics.Ids
 import androidx.compose.ui.graphics.SkiaBackedCanvas
-import androidx.compose.ui.graphics.notesDrawn
+import androidx.compose.ui.graphics.layersNote
 import androidx.compose.ui.graphics.BlendMode
 """),
     ),
@@ -176,6 +176,7 @@ val modules = mapOf(
             "nonAndroidMain" to listOf("androidx/compose/ui/graphics/SkiaBackedCanvas.nonAndroid.kt"),
         ),
         changed = drawnNotes,
+        desktopApi = true,
     ),
     "ui-backhandler" to Module(
         "compose/ui/ui-backhandler", api = listOf(runtime, ":ui-util"),
@@ -373,6 +374,8 @@ subprojects {
                 kotlin.srcDir(upstream.map { it.dir("$set/kotlin") })
             }
             if (set == "desktopNativeMain" && module.sharedFromMacos.isNotEmpty()) kotlin.srcDir(sharedFromMacos)
+            // What desktopNativeMain only declares, as it can't be compiled for both systems at once.
+            if (set == "linuxMain" || set == "mingwMain") kotlin.srcDir("src/desktopNativeTargets/kotlin")
             if (set == "nonAndroidMain") kotlin.srcDir(upstream.map { it.dir("jbMain/kotlin") })
             val left = module.replaced[set].orEmpty() + if (set == "nonAndroidMain") module.changed.keys else emptySet()
             if (left.isNotEmpty()) kotlin.exclude { it.path in left }
