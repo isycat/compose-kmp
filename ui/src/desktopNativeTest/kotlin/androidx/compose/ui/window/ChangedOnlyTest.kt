@@ -121,7 +121,11 @@ class ChangedOnlyTest {
             0 -> drawRect(box.color)
             1 -> drawRoundRect(box.color, cornerRadius = CornerRadius(n % 20))
             2 -> drawCircle(box.color, 5 + n % 20, Offset(n % 50, 20f), style = Stroke(1 + n % 7))
-            3 -> drawLine(box.color, Offset(n % 60, -5f), Offset(60 - n % 60, 45f), n % 9, StrokeCap.Square)
+            3 -> when (n.toInt() % 4) {
+                0 -> drawLine(box.color, Offset(n % 60, 0f), Offset(n % 60, 40f))
+                1 -> drawLine(box.color, Offset(0f, n % 40), Offset(60f, n % 40))
+                else -> drawLine(box.color, Offset(n % 60, -5f), Offset(60 - n % 60, 45f), n % 9, StrokeCap.Square)
+            }
             4 -> drawText(texts, "Text ${n.toInt() % 7} gy", Offset(n % 5, 2f), TextStyle(color = box.color, fontSize = (9 + n.toInt() % 6).sp))
             5 -> drawPath(Path().apply { moveTo(0f, 0f); cubicTo(n % 90, 5f, -10f, 60f, 50f, 30f); lineTo(n % 30, 0f); close() }, brush, style = if (n.toInt() % 2 == 0) Stroke(4f) else androidx.compose.ui.graphics.drawscope.Fill)
             6 -> drawImage(picture, dstOffset = IntOffset(n.toInt() % 40, 3), dstSize = IntSize(20 + n.toInt() % 10, 25), colorFilter = if (n.toInt() % 3 == 0) ColorFilter.tint(box.color) else null)
@@ -278,7 +282,35 @@ class ChangedOnlyTest {
         }
     }
 
-    private class Shown(private val scene: androidx.compose.ui.scene.ComposeScene, private val recomposer: FrameRecomposer, private val frames: SceneFrames) {
+    @Test
+    fun aHairlineReadOnlyAsItIsDrawnMoves() {
+        for (way in 0..4) {
+            var at by mutableStateOf(20f)
+            val upright = Rect(0f, 10f, 0f, 90f)
+            val top = Modifier.drawBehind {
+                val x = at
+                when (way) {
+                    0 -> drawLine(Color.White, Offset(x, 10f), Offset(x, 90f))
+                    1 -> drawLine(Color.White, Offset(10f, x), Offset(90f, x))
+                    2 -> drawPath(Path().apply { moveTo(x, upright.top); lineTo(x, upright.bottom) }, Color.White, style = Stroke(0f))
+                    3 -> drawPoints(listOf(Offset(x, 10f), Offset(x, 90f)), androidx.compose.ui.graphics.PointMode.Lines, Color.White)
+                    else -> scale(0.01f, 1f, Offset.Zero) { drawLine(Color.White, Offset(x * 100, 10f), Offset(x * 100, 90f)) }
+                }
+            }
+            window({ Layout({}, top) { _, _ -> layout(WIDTH, HEIGHT) {} } }) {
+                check("way $way at first")
+                drawIfAsked()
+                for (to in listOf(50f, 51f, 200f)) {
+                    at = to
+                    val areas = drawIfAsked() ?: fail("way $way: no frame is asked for as the state read while drawing changes")
+                    assertTrue(areas.isNotEmpty(), "way $way: nothing is drawn as the line moves to $to")
+                    check("way $way at $to", areas)
+                }
+            }
+        }
+    }
+
+    private class Shown(private val scene: androidx.compose.ui.scene.ComposeScene, private val recomposer: FrameRecomposer, private val frames: SceneFrames, private val asked: () -> Boolean) {
         private var time = 0L
         private val pixels = TestPixels(WIDTH, HEIGHT)
         private val drawing = ProcessorDrawing(pixels)
@@ -291,11 +323,21 @@ class ChangedOnlyTest {
             return areas
         }
 
+        /** The next frame, where the scene itself asks for one: what it drew, or null where nothing asked. */
+        fun drawIfAsked(): List<IntRect>? {
+            // State written since is seen as a window's loop sends its changes on.
+            androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+            if (!asked()) return null
+            time += 16_000_000
+            var areas = emptyList<IntRect>()
+            frames.run(scene, recomposer, time) { areas = drawing.draw(scene::draw) }
+            return areas
+        }
+
         private var before: TestPixels? = null
 
         /** Draws what changed, and fails where that is not all of it. Whether it was less than half of the window. */
-        fun check(what: String): Boolean {
-            val areas = draw()
+        fun check(what: String, areas: List<IntRect> = draw()): Boolean {
             val wholePixels = TestPixels(WIDTH, HEIGHT)
             val whole = ProcessorDrawing(wholePixels)
             whole.draw(scene::draw)
@@ -340,7 +382,8 @@ class ChangedOnlyTest {
     private fun window(content: @Composable () -> Unit, test: Shown.() -> Unit) {
         notesDrawn = true
         val recomposer = FrameRecomposer(Dispatchers.Unconfined) { }
-        val frames = SceneFrames { }
+        var asks = 0
+        val frames = SceneFrames { asks++ }
         val scene = CanvasLayersComposeScene(
             frameRecomposer = recomposer,
             platformContext = PlatformContext.Empty(),
@@ -350,7 +393,7 @@ class ChangedOnlyTest {
         try {
             scene.size = IntSize(WIDTH, HEIGHT)
             scene.setContent(content = content)
-            Shown(scene, recomposer, frames).apply { test(); close() }
+            Shown(scene, recomposer, frames) { (asks > 0).also { asks = 0 } }.apply { test(); close() }
         } finally {
             scene.close()
             recomposer.close()

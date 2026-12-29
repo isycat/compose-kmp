@@ -43,7 +43,8 @@ internal class Place(val a: Float, val b: Float, val c: Float, val d: Float, val
     )
 
     fun map(area: Area): Area {
-        if (area.isEmpty || area.isEverywhere) return area
+        // An upright or level line's area is empty too, and has its place.
+        if (area === Area.EMPTY || area.isEverywhere) return area
         val left = a * area.left; val right = a * area.right
         val top = c * area.top; val bottom = c * area.bottom
         val left2 = b * area.left; val right2 = b * area.right
@@ -205,7 +206,9 @@ internal class DrawnNotes {
             stroked || paint.mode != PaintMode.FILL -> area.outset(paint.strokeWidth / 2 * if (miter) max(1.5f, paint.strokeMiter) else 1.5f)
             else -> area
         }
-        pieces += Piece(whole, standing(covered).and(state.clip))
+        // A line without a width is a pixel wide, however small it is drawn, and a level or upright one has no size of its own.
+        val hair = (stroked || paint != null && paint.mode != PaintMode.FILL) && paint!!.strokeWidth == 0f
+        pieces += Piece(whole, standing(covered).outset(if (hair) 1f else 0f).and(state.clip))
     }
 
     /** A piece that covers [area], as measured, and looks as [key] says. */
