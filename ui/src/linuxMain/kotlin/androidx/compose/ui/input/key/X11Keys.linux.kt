@@ -39,6 +39,7 @@ private val KEYSYMS: Map<Int, Key> = mapOf(
     0xff57 to Key.MoveEnd,
     0xff63 to Key.Insert,
     0xff67 to Key.Menu,
+    0x1008ff57 to Key.Copy, 0x1008ff58 to Key.Cut, 0x1008ff6d to Key.Paste, // XF86Copy, XF86Cut, XF86Paste
     0xff61 to Key.PrintScreen,
     0xff13 to Key.Break, // Pause
     0xff14 to Key.ScrollLock,

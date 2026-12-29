@@ -231,9 +231,10 @@ val modules = mapOf(
         sharedFromMacos = listOf(
             "Clickable", "Overscroll", "RequestFocusOnClick", "LazyList", "CoreTextField", "TextFieldPointerModifier",
             "TouchMode", "TextFieldCoreModifier", "TextFieldKeyEventHandler", "TextFieldMagnifierNode", "SelectionController",
-            "DefaultTextSelectionColors", "SelectionGestures", "SelectionHandles", "Scrollable", "TextFieldScroll", "ContextMenu", "SelectionManager",
+            "DefaultTextSelectionColors", "SelectionGestures", "SelectionHandles", "Scrollable", "TextFieldScroll", "ContextMenu",
             "TextFieldSelectionManager", "BasicTextField",
         ).map { "$it.macos.kt" },
+        replaced = mapOf("nativeMain" to listOf("androidx/compose/foundation/text/KeyEventHelpers.native.kt")),
     ),
 )
 
