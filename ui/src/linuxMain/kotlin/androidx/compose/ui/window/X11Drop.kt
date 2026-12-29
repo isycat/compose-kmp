@@ -1,14 +1,16 @@
-@file:OptIn(ExperimentalForeignApi::class)
+@file:OptIn(ExperimentalForeignApi::class, ExperimentalComposeUiApi::class)
 
 package androidx.compose.ui.window
 
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.draganddrop.DropAnswer
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.FileUris
 import androidx.compose.ui.platform.x11.*
 import kotlinx.cinterop.*
 
 /**
- * Files dragged onto [window] from another program, by the desktops' own protocol (XDND, version 5). The program they
+ * Files, or text, dragged onto [window] from another program, by the desktops' own protocol (XDND, version 5). The program they
  * come from tells the window where they are with client messages, and gives their names once the window asks for them;
  * it is answered whether they could be dropped there once they are known.
  */
@@ -25,7 +27,12 @@ internal class X11Drop(private val display: CPointer<Display>, private val windo
         val selection = XInternAtom(display, "XdndSelection", 0)
         val types = XInternAtom(display, "XdndTypeList", 0)
         val copy = XInternAtom(display, "XdndActionCopy", 0)
+        val link = XInternAtom(display, "XdndActionLink", 0)
+        val actions = XInternAtom(display, "XdndActionList", 0)
         val uriList = XInternAtom(display, "text/uri-list", 0)
+
+        /** Text, the best first. */
+        val texts = listOf("text/plain;charset=utf-8", "UTF8_STRING", "text/plain").map { XInternAtom(display, it, 0) }
         val received = XInternAtom(display, "COMPOSE_DROP", 0)
         val inParts = XInternAtom(display, "INCR", 0)
     }
@@ -39,6 +46,16 @@ internal class X11Drop(private val display: CPointer<Display>, private val windo
     private var source: Window = 0UL
     private var names = Names.NotAsked
     private var at = Offset.Zero
+
+    /** What the source offers that is not asked for yet: the files' names, then text, which counts where there are none. */
+    private var offered = emptyList<Atom>()
+
+    /** What was asked for last, and the source's time then. */
+    private var asked: Atom = 0UL
+    private var time = 0UL
+
+    /** Whether the source lets a link be made; null until that matters. */
+    private var links: Boolean? = null
 
     /** What the source waits for until the names are known: whether they could be dropped, and that they were. */
     private var statusDue = false
@@ -62,11 +79,14 @@ internal class X11Drop(private val display: CPointer<Display>, private val windo
             atoms.enter -> {
                 ended()
                 source = from
-                names = if (offersFiles(event)) Names.NotAsked else Names.None
+                val types = types(event)
+                offered = listOfNotNull(atoms.uriList.takeIf { it in types }, atoms.texts.firstOrNull { it in types })
+                names = if (offered.isNotEmpty()) Names.NotAsked else Names.None
             }
             atoms.position -> if (from == source) {
                 at = place(event.data.l[2])
                 statusDue = true
+                if (event.data.l[4].toULong() == atoms.link) links = true
                 if (names == Names.NotAsked) ask(event.data.l[3].toULong()) else if (names != Names.Asked) status(drag.moved(at))
             }
             atoms.leave -> if (from == source) ended()
@@ -97,33 +117,48 @@ internal class X11Drop(private val display: CPointer<Display>, private val windo
 
     private fun ask(time: ULong) {
         names = Names.Asked
-        XConvertSelection(display, atoms.selection, atoms.uriList, atoms.received, window, time)
+        this.time = time
+        asked = offered.first()
+        offered = offered.drop(1)
+        XConvertSelection(display, atoms.selection, asked, atoms.received, window, time)
         XFlush(display)
     }
 
     private fun known(list: ByteArray?) {
         parts = null
-        val paths = list?.let { FileUris.paths(it.decodeToString()) }.orEmpty()
-        names = if (paths.isEmpty()) Names.None else Names.Known
-        val takes = drag.entered(paths, at)
-        if (statusDue) status(takes)
+        val said = list?.decodeToString()
+        val paths = if (asked == atoms.uriList) said?.let(FileUris::paths).orEmpty() else emptyList()
+        val text = said?.takeIf { asked != atoms.uriList && it.isNotEmpty() }
+        // Addresses of pages come as names of files do, and are none.
+        if (paths.isEmpty() && text == null && offered.isNotEmpty()) return ask(time)
+        names = if (paths.isEmpty() && text == null) Names.None else Names.Known
+        val answer = drag.entered(paths, at, text)
+        if (statusDue) status(answer)
         if (dropDue) finish()
     }
 
-    /** Tells the source whether the files could be dropped where they are; it is to tell every move. */
-    private fun status(takes: Boolean) {
+    /** Tells the source what dropping the files where they are does; it is to tell every move. */
+    private fun status(answer: DropAnswer) {
         statusDue = false
-        tell(atoms.status, if (takes) 1L else 0L, 0L, 0L, if (takes) atoms.copy.toLong() else 0L)
+        tell(atoms.status, if (answer == DropAnswer.None) 0L else 1L, 0L, 0L, action(answer))
+    }
+
+    /** The protocol's name for [answer]: a source that lists what it allows, and no link, is told of a copy. */
+    private fun action(answer: DropAnswer): Long = when (answer) {
+        DropAnswer.None -> 0L
+        DropAnswer.Copy -> atoms.copy.toLong()
+        DropAnswer.Link -> (if (links ?: (atoms.link in listed(atoms.actions)).also { links = it }) atoms.link else atoms.copy).toLong()
     }
 
     /** The files are dropped, and the source is told whether they were taken. */
     private fun finish() {
         val from = source
-        val taken = drag.dropped(at)
+        val done = drag.dropped(at)
+        val action = action(done)
         // Taking them may have closed the window, or run events of its own.
         if (source == from) source = 0UL
         dropDue = false
-        tell(atoms.finished, if (taken) 1L else 0L, if (taken) atoms.copy.toLong() else 0L, to = from)
+        tell(atoms.finished, if (done == DropAnswer.None) 0L else 1L, action, to = from)
     }
 
     private fun ended() {
@@ -131,6 +166,7 @@ internal class X11Drop(private val display: CPointer<Display>, private val windo
         statusDue = false
         dropDue = false
         parts = null
+        links = null
         drag.left()
     }
 
@@ -155,17 +191,20 @@ internal class X11Drop(private val display: CPointer<Display>, private val windo
         XSetErrorHandler(handler)
     }
 
-    /** Whether the source offers a list of files: it names three types in its message, or all of them on its window. */
-    private fun offersFiles(event: XClientMessageEvent): Boolean {
-        if (event.data.l[1] and 1L == 0L) return (2..4).any { event.data.l[it].toULong() == atoms.uriList }
-        var offered = false
+    /** The types the source offers: it names up to three in its message, or all of them on its window. */
+    private fun types(event: XClientMessageEvent): List<Atom> =
+        if (event.data.l[1] and 1L == 0L) (2..4).map { event.data.l[it].toULong() } else listed(atoms.types)
+
+    /** The names in the list [name] on the source's window; none where it has no such list, or is gone. */
+    private fun listed(name: Atom): List<Atom> {
+        var names = emptyList<Atom>()
         mayFail {
-            property(source, atoms.types, delete = false) { _, format, data, count ->
-                val types = data.reinterpret<AtomVar>()
-                offered = format == 32 && (0 until count).any { types[it] == atoms.uriList }
+            property(source, name, delete = false) { _, format, data, count ->
+                val atoms = data.reinterpret<AtomVar>()
+                if (format == 32) names = List(count) { atoms[it] }
             }
         }
-        return offered
+        return names
     }
 
     /** The names as they came, and their type; read, they are taken off the window, which asks for the next part. */
