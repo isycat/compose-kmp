@@ -577,9 +577,12 @@ internal class ComposeNativeWindow(
 
     fun focused(focused: Boolean) {
         windowInfo.isWindowFocused = focused
+        // A key let go elsewhere is never heard here.
+        if (!focused) windowInfo.keyboardModifiers = PointerKeyboardModifiers()
     }
 
     fun pointer(type: PointerEventType, x: Float, y: Float, modifiers: PointerKeyboardModifiers, button: PointerButton? = null, buttons: PointerButtons? = null) {
+        windowInfo.keyboardModifiers = modifiers
         scene.sendPointerEvent(eventType = type, position = Offset(x, y), buttons = buttons, keyboardModifiers = modifiers, button = button)
     }
 
@@ -588,6 +591,7 @@ internal class ComposeNativeWindow(
      * it took on the way go with it, their places as the change's history and all of each as its nativeEvent.
      */
     fun pen(event: PenEvent, modifiers: PointerKeyboardModifiers) {
+        windowInfo.keyboardModifiers = modifiers
         val now = currentTimeMillis()
         val ended = event.samples.last().timeMillis
         scene.sendPointerEvent(
@@ -616,6 +620,7 @@ internal class ComposeNativeWindow(
 
     /** A wheel turned by [delta] steps (positive: down, right), each [lines] lines, unless [byPage]. */
     fun wheel(x: Float, y: Float, delta: Offset, modifiers: PointerKeyboardModifiers, lines: Int, byPage: Boolean = false, precise: Boolean = false, buttons: PointerButtons? = null) {
+        windowInfo.keyboardModifiers = modifiers
         scene.sendPointerEvent(
             eventType = PointerEventType.Scroll,
             position = Offset(x, y),
@@ -628,6 +633,7 @@ internal class ComposeNativeWindow(
 
     /** A key pressed or released; [codePoint] the character it types, 0 where none. As in Compose's own windows, an Escape that nothing used goes back: it closes a popup. */
     fun key(key: Key, pressed: Boolean, codePoint: Int, modifiers: PointerKeyboardModifiers) {
+        windowInfo.keyboardModifiers = modifiers
         val event = KeyEvent(
             InternalKeyEvent(
                 key = key,

@@ -13,7 +13,11 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.key.utf16CodePoint
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerKeyboardModifiers
+import androidx.compose.ui.input.pointer.isShiftPressed
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.x11.*
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
@@ -60,6 +64,34 @@ class X11NumpadTest {
             pressAndRelease(digit, character) + pressAndRelease(plain, null) + pressAndRelease(plain, null) + pressAndRelease(plain, null)
         } + pressAndRelease(Key.NumPad1, '1')
         assertEquals(expected.joinToString("\n"), told.joinToString("\n") { if (it.type == KeyEventType.KeyDown && it.codePoint >= 32) "$it" else "${it.copy(codePoint = 0)}" })
+    }
+
+    /** What a control asks as it is pressed: a click says nothing of the keys itself. */
+    @Test
+    fun theWindowTellsWhichKeysAreHeld() {
+        if (getenv("DISPLAY") == null) return println("skipped: no display")
+        val held = ArrayList<Boolean>()
+        Window("Held keys", DpSize(200.dp, 100.dp)) {
+            val focus = remember { FocusRequester() }
+            val info = LocalWindowInfo.current
+            Layout(Modifier.onKeyEvent { held += info.keyboardModifiers.isShiftPressed; true }.focusRequester(focus).focusTarget()) { _, _ -> layout(10, 10) {} }
+            LaunchedEffect(Unit) {
+                focus.requestFocus()
+                repeat(2) { withFrameNanos { } }
+                val id = nativeWindows.single().system.id
+                for (state in listOf(ShiftMask.toUInt(), 0u)) send(id, XK_KP_End, state, pressed = true)
+                for (frame in 0 until 300) if (held.size < 2) withFrameNanos { }
+                nativeWindows.single().apply {
+                    pointer(PointerEventType.Move, 5f, 5f, PointerKeyboardModifiers(isShiftPressed = true))
+                    held += info.keyboardModifiers.isShiftPressed
+                    focused(false)
+                    held += info.keyboardModifiers.isShiftPressed
+                }
+                window.close()
+            }
+        }
+        runWindows()
+        assertEquals(listOf(true, false, true, false), held)
     }
 
     private data class Told(val key: Key, val type: KeyEventType, val codePoint: Int)
