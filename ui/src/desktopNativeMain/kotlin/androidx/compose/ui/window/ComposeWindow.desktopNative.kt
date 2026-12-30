@@ -28,6 +28,13 @@ import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.PointerKeyboardModifiers
 import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.isAltGraphPressed
+import androidx.compose.ui.input.pointer.isAltPressed
+import androidx.compose.ui.input.pointer.isCapsLockOn
+import androidx.compose.ui.input.pointer.isCtrlPressed
+import androidx.compose.ui.input.pointer.isMetaPressed
+import androidx.compose.ui.input.pointer.isNumLockOn
+import androidx.compose.ui.input.pointer.isShiftPressed
 import androidx.compose.ui.navigationevent.BackNavigationEventInput
 import androidx.compose.ui.platform.DefaultArchitectureComponentsOwner
 import androidx.compose.ui.platform.FrameRecomposer
@@ -577,9 +584,12 @@ internal class ComposeNativeWindow(
 
     fun focused(focused: Boolean) {
         windowInfo.isWindowFocused = focused
+        // Keys released in another program's window aren't told to this one.
+        if (!focused) windowInfo.keyboardModifiers = PointerKeyboardModifiers()
     }
 
     fun pointer(type: PointerEventType, x: Float, y: Float, modifiers: PointerKeyboardModifiers, button: PointerButton? = null, buttons: PointerButtons? = null) {
+        windowInfo.keyboardModifiers = modifiers
         scene.sendPointerEvent(eventType = type, position = Offset(x, y), buttons = buttons, keyboardModifiers = modifiers, button = button)
     }
 
@@ -588,6 +598,7 @@ internal class ComposeNativeWindow(
      * it took on the way go with it, their places as the change's history and all of each as its nativeEvent.
      */
     fun pen(event: PenEvent, modifiers: PointerKeyboardModifiers) {
+        windowInfo.keyboardModifiers = modifiers
         val now = currentTimeMillis()
         val ended = event.samples.last().timeMillis
         scene.sendPointerEvent(
@@ -616,6 +627,7 @@ internal class ComposeNativeWindow(
 
     /** A wheel turned by [delta] steps (positive: down, right), each [lines] lines, unless [byPage]. */
     fun wheel(x: Float, y: Float, delta: Offset, modifiers: PointerKeyboardModifiers, lines: Int, byPage: Boolean = false, precise: Boolean = false, buttons: PointerButtons? = null) {
+        windowInfo.keyboardModifiers = modifiers
         scene.sendPointerEvent(
             eventType = PointerEventType.Scroll,
             position = Offset(x, y),
@@ -628,6 +640,7 @@ internal class ComposeNativeWindow(
 
     /** A key pressed or released; [codePoint] the character it types, 0 where none. As in Compose's own windows, an Escape that nothing used goes back: it closes a popup. */
     fun key(key: Key, pressed: Boolean, codePoint: Int, modifiers: PointerKeyboardModifiers) {
+        windowInfo.keyboardModifiers = modifiers.after(key, pressed)
         val event = KeyEvent(
             InternalKeyEvent(
                 key = key,
@@ -642,5 +655,16 @@ internal class ComposeNativeWindow(
         if (!scene.sendKeyEvent(event)) unusedKeys.onKeyEvent(event)
     }
 }
+
+/** These once [key] is [pressed] or released: X11 tells a key's event with what was held before it. */
+private fun PointerKeyboardModifiers.after(key: Key, pressed: Boolean) = PointerKeyboardModifiers(
+    isCtrlPressed = if (key == Key.CtrlLeft || key == Key.CtrlRight) pressed else isCtrlPressed,
+    isMetaPressed = if (key == Key.MetaLeft || key == Key.MetaRight) pressed else isMetaPressed,
+    isAltPressed = if (key == Key.AltLeft || key == Key.AltRight) pressed else isAltPressed,
+    isShiftPressed = if (key == Key.ShiftLeft || key == Key.ShiftRight) pressed else isShiftPressed,
+    isAltGraphPressed = isAltGraphPressed,
+    isCapsLockOn = isCapsLockOn,
+    isNumLockOn = isNumLockOn,
+)
 
 private object NATIVE_KEY_EVENT
