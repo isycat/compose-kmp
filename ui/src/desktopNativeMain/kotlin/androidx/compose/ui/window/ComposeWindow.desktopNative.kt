@@ -65,9 +65,13 @@ import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import org.jetbrains.skia.BackendRenderTarget
+import org.jetbrains.skia.Bitmap
+import org.jetbrains.skia.ColorAlphaType
 import org.jetbrains.skia.ColorSpace
+import org.jetbrains.skia.ColorType
 import org.jetbrains.skia.DirectContext
 import org.jetbrains.skia.FramebufferFormat
+import org.jetbrains.skia.ImageInfo
 import org.jetbrains.skia.Surface
 import org.jetbrains.skia.SurfaceColorFormat
 import org.jetbrains.skia.SurfaceOrigin
@@ -95,6 +99,14 @@ class NativeWindow internal constructor(internal val compose: ComposeNativeWindo
 
     /** Whether the window is still open: not yet closed. */
     val isOpen: Boolean get() = !compose.disposed
+
+    /**
+     * The window's picture as it is now, in device pixels: its frame is drawn at once, and read back from what Skia drew
+     * rather than from the system, so nothing over the window, no desktop nobody sees and no graphics driver changes it.
+     * What other programs or runtimes draw in windows of their own inside this one is not in it. It is the caller's to
+     * close. On the main thread; null where there is none: while a window draws its frame, of a window closed or without a size.
+     */
+    fun capture(): Bitmap? = compose.capture()
 }
 
 /**
@@ -427,6 +439,10 @@ internal class ComposeNativeWindow(
     private var unseen = false
     private val start = TimeSource.Monotonic.markNow()
 
+    /** Whether the frame drawing now is to be read back, and what was read of it ([capture]). */
+    private var capturing = false
+    private var captured: Bitmap? = null
+
     init {
         nativeWindows += this
         scene.density = Density(WindowSystem.scale)
@@ -466,6 +482,20 @@ internal class ComposeNativeWindow(
     /** Draws the window synchronously when safe (not already inside a draw pass), used during Win32 modal resize loops. */
     fun renderNow() {
         if (drawingWindow == null) renderIfNeeded()
+    }
+
+    /** As [NativeWindow.capture]. */
+    fun capture(): Bitmap? {
+        if (drawingWindow != null || disposed) return null
+        frames.lost()
+        capturing = true
+        try {
+            renderIfNeeded()
+            return captured
+        } finally {
+            capturing = false
+            captured = null
+        }
     }
 
     /** The window moved to a display with scale [scale] device pixels per dp. */
@@ -520,6 +550,7 @@ internal class ComposeNativeWindow(
             notesDrawn = true
         }
         val changed = picture.draw(scene::draw)
+        if (capturing) captured = picture.read()
         if (unseen) picture.pixels.show(listOf(IntRect(0, 0, picture.pixels.width, picture.pixels.height)))
         else if (changed.isNotEmpty()) picture.pixels.show(changed)
         unseen = false
@@ -545,9 +576,29 @@ internal class ComposeNativeWindow(
             Surface.makeFromBackendRenderTarget(context, target, SurfaceOrigin.BOTTOM_LEFT, SurfaceColorFormat.RGBA_8888, ColorSpace.sRGB)
                 ?.also { surface = it } ?: error("Skia made no surface for the window's OpenGL framebuffer")
         }
-        draw(surface.canvas)
+        if (capturing) drawAndRead(context, surface) else draw(surface.canvas)
         context.flush()
         system.swap()
+    }
+
+    /**
+     * Draws the frame on a picture of its own, read back, and that on the window's framebuffer. The framebuffer's own pixels
+     * are the system's: OpenGL leaves undefined what it holds of a window that is hidden or covered.
+     */
+    private fun drawAndRead(context: DirectContext, window: Surface) {
+        val own = Surface.makeRenderTarget(context, false, ImageInfo(width, height, ColorType.RGBA_8888, ColorAlphaType.PREMUL, ColorSpace.sRGB))
+        // None as large as the window: the frame is drawn, and there is no picture of it.
+            ?: return draw(window.canvas)
+        try {
+            draw(own.canvas)
+            captured = own.read(width, height)
+            window.canvas.clear(0)
+            val image = own.makeImageSnapshot()
+            window.canvas.drawImage(image, 0f, 0f)
+            image.close()
+        } finally {
+            own.close()
+        }
     }
 
     /** The scene's picture drawn on [canvas]. */

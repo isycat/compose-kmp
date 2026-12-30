@@ -11,6 +11,7 @@ import kotlin.concurrent.atomics.fetchAndIncrement
 import kotlin.native.concurrent.ObsoleteWorkersApi
 import kotlin.native.concurrent.TransferMode
 import kotlin.native.concurrent.Worker
+import org.jetbrains.skia.Bitmap
 import org.jetbrains.skia.Canvas
 import org.jetbrains.skia.ColorAlphaType
 import org.jetbrains.skia.ColorSpace
@@ -105,6 +106,9 @@ internal class ProcessorDrawing(val pixels: WindowPixels) {
         }
     }
 
+    /** The picture as it is now, a copy. */
+    fun read(): Bitmap? = surfaces[0].read(pixels.width, pixels.height)
+
     fun close() {
         for (surface in surfaces) surface.close()
         pixels.close()
@@ -116,6 +120,14 @@ internal class ProcessorDrawing(val pixels: WindowPixels) {
 
         const val LEAST_ROWS = 16
     }
+}
+
+/** What is drawn on it, [width] by [height], as BGRA pixels in memory of their own; null where it cannot be read. */
+internal fun Surface.read(width: Int, height: Int): Bitmap? {
+    val bitmap = Bitmap()
+    if (bitmap.allocPixels(ImageInfo(width, height, ColorType.BGRA_8888, ColorAlphaType.PREMUL, ColorSpace.sRGB)) && readPixels(bitmap, 0, 0)) return bitmap.setImmutable()
+    bitmap.close()
+    return null
 }
 
 /** The main thread and those that help it draw, one a processor, of no more than [MOST]. */
