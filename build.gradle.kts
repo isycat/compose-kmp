@@ -58,8 +58,8 @@ class Module(
     val optIns: List<String> = emptyList(),
     val sharedFromMacos: List<String> = emptyList(),
     val replaced: Map<String, List<String>> = emptyMap(),
-    /** Upstream's files that are taken with changes: of each, by its path, what stands in it and what comes there. */
-    val changed: Map<String, List<Change>> = emptyMap(),
+    /** Upstream's files that are taken with changes, by source set: of each, by its path, what stands in it and what comes there. */
+    val changed: Map<String, Map<String, List<Change>>> = emptyMap(),
     /** Whether src/desktopNativeMain has an API of its own (`Window`), and not only what upstream expects of a system. */
     val desktopApi: Boolean = false,
 )
@@ -162,6 +162,100 @@ import androidx.compose.ui.graphics.BlendMode
     ),
 )
 
+/**
+ * androidx's own fix, not yet in this release of Compose: what compares a layout's modifiers let go of neither list
+ * afterwards. Both go on to other layouts, so one still shown kept the modifiers of one long gone, and all they reach
+ * (a closed document). An update of Compose that has it ends the build here: then this goes.
+ */
+val differLetsGo = mapOf(
+    "androidx/compose/ui/node/NodeChain.kt" to listOf(
+        Change("import androidx.collection.MutableObjectList\n", "import androidx.collection.MutableObjectList\nimport androidx.collection.ObjectList\nimport androidx.collection.emptyObjectList\n"),
+        Change("""    private fun getDiffer(
+        head: Modifier.Node,
+        offset: Int,
+        before: MutableObjectList<Modifier.Element>,
+        after: MutableObjectList<Modifier.Element>,
+        shouldAttachOnInsert: Boolean,
+    ): Differ {
+        val current = cachedDiffer
+        @Suppress("IfThenToElvis")
+        return if (current == null) {
+            Differ(
+                    head,
+                    offset,
+                    before,
+                    after,
+                    // TODO: is this always true?
+                    shouldAttachOnInsert,
+                )
+                .also { cachedDiffer = it }
+        } else {
+            current.also {
+                it.node = head
+                it.offset = offset
+                it.before = before
+                it.after = after
+                it.shouldAttachOnInsert = shouldAttachOnInsert
+            }
+        }
+    }
+
+""", ""),
+        Change("""    private inner class Differ(
+        var node: Modifier.Node,
+        var offset: Int,
+        var before: MutableObjectList<Modifier.Element>,
+        var after: MutableObjectList<Modifier.Element>,
+        var shouldAttachOnInsert: Boolean,
+    ) : DiffCallback {
+""", """    private inner class Differ : DiffCallback {
+        private var node: Modifier.Node = sentinelHead
+        private var offset = 0
+        private var before: ObjectList<Modifier.Element> = emptyObjectList()
+        private var after: ObjectList<Modifier.Element> = emptyObjectList()
+        private var shouldAttachOnInsert = false
+
+        fun update(
+            tail: Modifier.Node,
+            offset: Int,
+            before: ObjectList<Modifier.Element>,
+            after: ObjectList<Modifier.Element>,
+            shouldAttachOnInsert: Boolean,
+        ) {
+            this.node = tail
+            this.offset = offset
+            this.before = before
+            this.after = after
+            this.shouldAttachOnInsert = shouldAttachOnInsert
+        }
+
+        /**
+         * Drops what [update] gave this Differ. The modifier lists go back to the root chain's pool
+         * after the diff, where another LayoutNode can take them, and [node] can be removed later
+         * without another diff, so a cached Differ must not keep them.
+         */
+        fun reset() {
+            node = sentinelHead
+            offset = 0
+            before = emptyObjectList()
+            after = emptyObjectList()
+            shouldAttachOnInsert = false
+        }
+
+"""),
+        Change("""        val differ = getDiffer(tail, offset, before, after, shouldAttachOnInsert)
+        cachedDiffer = null
+        executeDiff(before.size - offset, after.size - offset, differ)
+""", """        val differ = cachedDiffer ?: Differ()
+        cachedDiffer = null
+        // TODO: is shouldAttachOnInsert always true?
+        differ.update(tail, offset, before, after, shouldAttachOnInsert)
+        executeDiff(before.size - offset, after.size - offset, differ)
+        differ.reset()
+"""),
+    ),
+)
+
 val modules = mapOf(
     "ui-util" to Module("compose/ui/ui-util", implementation = listOf(collection, runtime, atomicfu), desktopApi = true),
     "ui-geometry" to Module("compose/ui/ui-geometry", api = listOf(annotation), implementation = listOf(runtime, ":ui-util")),
@@ -186,7 +280,7 @@ val modules = mapOf(
             "nativeMain" to listOf("androidx/compose/ui/text/platform/NativeFont.native.kt"),
             "nonAndroidMain" to listOf("androidx/compose/ui/graphics/SkiaBackedCanvas.nonAndroid.kt"),
         ),
-        changed = drawnNotes,
+        changed = mapOf("nonAndroidMain" to drawnNotes),
         desktopApi = true,
     ),
     "ui-backhandler" to Module(
@@ -209,6 +303,7 @@ val modules = mapOf(
         ),
         optIns = listOf("androidx.compose.ui.ExperimentalComposeUiApi", "androidx.compose.ui.InternalComposeUiApi"),
         replaced = mapOf("nonJvmMain" to listOf("androidx/compose/ui/Actuals.nonJvm.kt")),
+        changed = mapOf("commonMain" to differLetsGo),
         sharedFromMacos = listOf("Key.macos.kt"),
         desktopApi = true,
     ),
@@ -329,20 +424,20 @@ subprojects {
         val changes = module.changed
         val from = upstream
         val into = layout.buildDirectory.dir("changed-sources")
-        inputs.property("changes", changes.mapValues { (_, all) -> all.map { listOf(it.from, it.to, it.times.toString()) } })
-        inputs.dir(from.map { it.dir("nonAndroidMain/kotlin") }).optional()
+        inputs.property("changes", changes.mapValues { (_, files) -> files.mapValues { (_, all) -> all.map { listOf(it.from, it.to, it.times.toString()) } } })
+        for (set in changes.keys) inputs.dir(from.map { it.dir("$set/kotlin") })
         outputs.dir(into)
         doLast {
             into.get().asFile.deleteRecursively()
-            for ((path, all) in changes) {
-                var text = from.get().file("nonAndroidMain/kotlin/$path").asFile.readText().replace("\r\n", "\n")
+            for ((set, files) in changes) for ((path, all) in files) {
+                var text = from.get().file("$set/kotlin/$path").asFile.readText().replace("\r\n", "\n")
                 for (change in all) {
                     val times = text.windowed(change.from.length).count { it == change.from }
                     check(times == change.times) { "$path has this $times times, not ${change.times}:\n${change.from}" }
                     text = text.replace(change.from, change.to)
                 }
                 // Under a name of its own, as the file it takes the place of is left out by its path.
-                into.get().file(path.removeSuffix(".kt") + ".changed.kt").asFile.apply { parentFile.mkdirs() }.writeText(text)
+                into.get().file("$set/${path.removeSuffix(".kt")}.changed.kt").asFile.apply { parentFile.mkdirs() }.writeText(text)
             }
         }
     }
@@ -389,9 +484,10 @@ subprojects {
             // What desktopNativeMain only declares, as it can't be compiled for both systems at once.
             if (set == "linuxMain" || set == "mingwMain") kotlin.srcDir("src/desktopNativeTargets/kotlin")
             if (set == "nonAndroidMain") kotlin.srcDir(upstream.map { it.dir("jbMain/kotlin") })
-            val left = module.replaced[set].orEmpty() + if (set == "nonAndroidMain") module.changed.keys else emptySet()
+            val changed = module.changed[set].orEmpty()
+            val left = module.replaced[set].orEmpty() + changed.keys
             if (left.isNotEmpty()) kotlin.exclude { it.path in left }
-            if (set == "nonAndroidMain" && module.changed.isNotEmpty()) kotlin.srcDir(changedSources)
+            if (changed.isNotEmpty()) kotlin.srcDir(changedSources.map { layout.buildDirectory.dir("changed-sources/$set") })
             languageSettings {
                 optIn("kotlin.RequiresOptIn")
                 optIn("kotlinx.cinterop.ExperimentalForeignApi")
