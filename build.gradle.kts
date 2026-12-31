@@ -51,6 +51,16 @@ tasks.register<GitSources>("skikoSources") {
 /** [to] in the place of [from] in a file of upstream's, where that stands [times] times: any other number ends the build, as after an update of Compose. */
 class Change(val from: String, val to: String, val times: Int = 1)
 
+/**
+ * A node keeps what compared its modifiers for the next time, and with it a list of modifiers that goes back to be used for other
+ * nodes: a view that is still shown held all that the modifiers of a closed one held. What compares them is made anew instead.
+ */
+val keptModifiers = mapOf(
+    "androidx/compose/ui/node/NodeChain.kt" to listOf(
+        Change("        cachedDiffer = differ\n", ""),
+    ),
+)
+
 class Module(
     val upstream: String,
     val api: List<String> = emptyList(),
@@ -58,8 +68,8 @@ class Module(
     val optIns: List<String> = emptyList(),
     val sharedFromMacos: List<String> = emptyList(),
     val replaced: Map<String, List<String>> = emptyMap(),
-    /** Upstream's files that are taken with changes: of each, by its path, what stands in it and what comes there. */
-    val changed: Map<String, List<Change>> = emptyMap(),
+    /** Upstream's files that are taken with changes, by source set: of each, by its path, what stands in it and what comes there. */
+    val changed: Map<String, Map<String, List<Change>>> = emptyMap(),
     /** Whether src/desktopNativeMain has an API of its own (`Window`), and not only what upstream expects of a system. */
     val desktopApi: Boolean = false,
 )
@@ -186,7 +196,7 @@ val modules = mapOf(
             "nativeMain" to listOf("androidx/compose/ui/text/platform/NativeFont.native.kt"),
             "nonAndroidMain" to listOf("androidx/compose/ui/graphics/SkiaBackedCanvas.nonAndroid.kt"),
         ),
-        changed = drawnNotes,
+        changed = mapOf("nonAndroidMain" to drawnNotes),
         desktopApi = true,
     ),
     "ui-backhandler" to Module(
@@ -209,6 +219,7 @@ val modules = mapOf(
         ),
         optIns = listOf("androidx.compose.ui.ExperimentalComposeUiApi", "androidx.compose.ui.InternalComposeUiApi"),
         replaced = mapOf("nonJvmMain" to listOf("androidx/compose/ui/Actuals.nonJvm.kt")),
+        changed = mapOf("commonMain" to keptModifiers),
         sharedFromMacos = listOf("Key.macos.kt"),
         desktopApi = true,
     ),
@@ -326,16 +337,16 @@ subprojects {
     val changedSources = tasks.register("changedSources") {
         description = "Compose's own files that this build takes with changes."
         dependsOn(composeSources)
-        val changes = module.changed
+        val changes = module.changed.flatMap { (set, files) -> files.map { (path, all) -> "$set/kotlin/$path" to all } }.toMap()
         val from = upstream
         val into = layout.buildDirectory.dir("changed-sources")
         inputs.property("changes", changes.mapValues { (_, all) -> all.map { listOf(it.from, it.to, it.times.toString()) } })
-        inputs.dir(from.map { it.dir("nonAndroidMain/kotlin") }).optional()
+        inputs.files(from.map { dir -> changes.keys.map { dir.file(it) } })
         outputs.dir(into)
         doLast {
             into.get().asFile.deleteRecursively()
             for ((path, all) in changes) {
-                var text = from.get().file("nonAndroidMain/kotlin/$path").asFile.readText().replace("\r\n", "\n")
+                var text = from.get().file(path).asFile.readText().replace("\r\n", "\n")
                 for (change in all) {
                     val times = text.windowed(change.from.length).count { it == change.from }
                     check(times == change.times) { "$path has this $times times, not ${change.times}:\n${change.from}" }
@@ -389,9 +400,9 @@ subprojects {
             // What desktopNativeMain only declares, as it can't be compiled for both systems at once.
             if (set == "linuxMain" || set == "mingwMain") kotlin.srcDir("src/desktopNativeTargets/kotlin")
             if (set == "nonAndroidMain") kotlin.srcDir(upstream.map { it.dir("jbMain/kotlin") })
-            val left = module.replaced[set].orEmpty() + if (set == "nonAndroidMain") module.changed.keys else emptySet()
+            val left = module.replaced[set].orEmpty() + module.changed[set]?.keys.orEmpty()
             if (left.isNotEmpty()) kotlin.exclude { it.path in left }
-            if (set == "nonAndroidMain" && module.changed.isNotEmpty()) kotlin.srcDir(changedSources)
+            if (set in module.changed) kotlin.srcDir(changedSources.map { layout.buildDirectory.dir("changed-sources/$set/kotlin").get() })
             languageSettings {
                 optIn("kotlin.RequiresOptIn")
                 optIn("kotlinx.cinterop.ExperimentalForeignApi")
