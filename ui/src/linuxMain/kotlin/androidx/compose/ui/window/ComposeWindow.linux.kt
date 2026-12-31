@@ -1,4 +1,4 @@
-@file:OptIn(ExperimentalForeignApi::class)
+@file:OptIn(ExperimentalForeignApi::class, ExperimentalAtomicApi::class)
 
 package androidx.compose.ui.window
 
@@ -18,6 +18,8 @@ import androidx.compose.ui.platform.X11Clipboard
 import androidx.compose.ui.platform.systemClipboard
 import androidx.compose.ui.platform.x11.*
 import androidx.compose.ui.util.DesktopNativeMainThread
+import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlinx.cinterop.*
 import platform.posix.POLLIN
 import platform.posix.poll
@@ -87,11 +89,14 @@ internal object X11 {
     /** The pen tablets, where the server has XInput 2. */
     val pens: X11Pens? by lazy { X11Pens.of(display) }
 
+    /** Whether a byte lies in [wakePipe] unread. One is enough: with one for each piece of work a full pipe held up the main thread, which alone empties it, for good. */
+    private val woken = AtomicBoolean(false)
+
     /** A pipe the main thread waits on beside the display's connection: work queued from another thread wakes it. */
     private val wakePipe = IntArray(2).also { fds ->
         fds.usePinned { check(platform.posix.pipe(it.addressOf(0)) == 0) { "pipe() failed" } }
         DesktopNativeMainThread.wake = {
-            memScoped { val byte = alloc<ByteVar>(); write(fds[1], byte.ptr, 1u) }
+            if (woken.compareAndSet(expectedValue = false, newValue = true)) memScoped { val byte = alloc<ByteVar>(); write(fds[1], byte.ptr, 1u) }
         }
     }
 
@@ -160,6 +165,8 @@ internal object X11 {
         if (fds[1].revents.toInt() and POLLIN != 0) {
             val buffer = allocArray<ByteVar>(64)
             read(wakePipe[0], buffer, 64u)
+            // Only after the read, or the next byte could be read with this one and the loop never woken. Work queued in between is found by the loop, which looks at the queue next.
+            woken.store(false)
         }
     }
 }
