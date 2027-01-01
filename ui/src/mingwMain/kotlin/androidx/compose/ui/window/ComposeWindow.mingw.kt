@@ -16,6 +16,7 @@ import androidx.compose.ui.platform.Win32Clipboard
 import androidx.compose.ui.platform.systemClipboard
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.util.DesktopNativeMainThread
+import kotlin.concurrent.Volatile
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.native.concurrent.FutureState
 import kotlin.native.concurrent.TransferMode
@@ -141,6 +142,13 @@ internal object Win32 {
 
     val refreshes = Refreshes()
 
+    private val compositor by lazy { CompositorFrames() }
+
+    /** Waits for the compositor's next frame on the main thread: half a second at most, as the windows stand still with it. */
+    fun awaitCompositor() {
+        compositor.next(500u)
+    }
+
     fun createWindow(title: String, width: Int, height: Int): HWND = memScoped {
         val style = WS_OVERLAPPEDWINDOW.toUInt()
         // The window's outer size for a client area of [width] by [height] device pixels.
@@ -232,9 +240,10 @@ internal object Win32 {
 
 /**
  * The screen's refreshes, as the desktop's compositor (DWM) tells them: a thread of its own waits for the compositor's
- * next frame (DwmFlush) each time one is asked for, and hands the call to the main thread.
+ * next frame each time one is asked for, and hands the call to the main thread. Where that frame does not come, the call
+ * comes by time: a frame waited for without end would be the windows' last.
  */
-internal class Refreshes {
+internal class Refreshes(private val frames: CompositorFrames = CompositorFrames()) {
     private val worker = Worker.start(name = "Refreshes")
     private var waiting = false
     private var onRefresh: (() -> Unit)? = null
@@ -244,8 +253,13 @@ internal class Refreshes {
         if (waiting) return
         waiting = true
         worker.execute(TransferMode.SAFE, { this }) { refreshes ->
-            // Where the compositor tells none (a screen asleep), a tenth of a second stands in for it.
-            if (DwmFlush() != 0) Sleep(100u)
+            when (refreshes.frames.next(LONGEST_REFRESH)) {
+                true -> {}
+                // Where the compositor tells none (a screen asleep), a tenth of a second stands in for it.
+                false -> Sleep(LONGEST_REFRESH)
+                // Where it does not answer at all, a 60 Hz screen's refresh, until it does.
+                null -> Sleep(16u)
+            }
             DesktopNativeMainThread.dispatcher.dispatch(EmptyCoroutineContext, Runnable { refreshes.refreshed() })
         }
     }
@@ -255,6 +269,39 @@ internal class Refreshes {
         val call = onRefresh ?: return
         onRefresh = null
         call()
+    }
+
+    private companion object {
+        /** In milliseconds: a 10 Hz screen's refresh. */
+        const val LONGEST_REFRESH = 100u
+    }
+}
+
+/**
+ * The compositor's frames, waited for no longer than the caller says: DwmFlush has no limit of its own, so it is called
+ * ([flush]: whether it told of a frame) on a thread beside the caller's. Used from one thread at a time.
+ */
+internal class CompositorFrames(private val flush: () -> Boolean = { DwmFlush() == 0 }) {
+    private val worker = Worker.start(name = "Compositor frames")
+
+    /** Set while no [flush] is out. */
+    private val ended: HANDLE = CreateEventW(null, 1, 1, null) ?: error("CreateEventW failed: ${GetLastError()}")
+
+    @Volatile
+    private var told = false
+
+    /**
+     * Waits for the next frame, [longest] milliseconds at most: whether the compositor told of one; null where it has not
+     * answered, and at once while an earlier call is still unanswered.
+     */
+    fun next(longest: UInt): Boolean? {
+        if (WaitForSingleObject(ended, 0u) != WAIT_OBJECT_0) return null
+        ResetEvent(ended)
+        worker.execute(TransferMode.SAFE, { this }) { frames ->
+            frames.told = frames.flush()
+            SetEvent(frames.ended)
+        }
+        return if (WaitForSingleObject(ended, longest) == WAIT_OBJECT_0) told else null
     }
 }
 
@@ -548,7 +595,7 @@ internal class Win32SystemWindow(
             GdiFlush()
             ReleaseDC(hwnd, screen)
             if (cloaked) {
-                DwmFlush()
+                Win32.awaitCompositor()
                 uncloak()
             }
             drawn = true
@@ -584,7 +631,7 @@ internal class Win32SystemWindow(
         if (cloaked) {
             // The first frame: painted on the window, taken by the compositor, the window shown, and then swapped.
             paintFrame()
-            DwmFlush()
+            Win32.awaitCompositor()
             uncloak()
         }
         SwapBuffers(dc)

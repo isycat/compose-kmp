@@ -1,4 +1,4 @@
-@file:OptIn(InternalComposeUiApi::class)
+@file:OptIn(InternalComposeUiApi::class, ExperimentalAtomicApi::class)
 
 package androidx.compose.ui.window
 
@@ -54,6 +54,8 @@ import androidx.compose.ui.unit.toSize
 import androidx.compose.ui.util.DesktopNativeMainThread
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.enableSavedStateHandles
+import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
@@ -155,8 +157,8 @@ fun runWindows() {
 
 /**
  * Told each time a window comes to want a frame, where the program paces the windows' frames itself, as a frame
- * scheduler does at the screen's refreshes ([atNextRefresh]); it then draws them with [renderWindows]. Unset, each turn of
- * [runWindows] draws the windows that want a frame.
+ * scheduler does at the screen's refreshes ([atNextRefresh]); it then draws them with [renderWindows]. Called on the thread
+ * that asked, which may be any. Unset, each turn of [runWindows] draws the windows that want a frame.
  */
 var windowFrames: (() -> Unit)? = null
 
@@ -388,10 +390,20 @@ internal class ComposeNativeWindow(
     override val window = NativeWindow(this)
     var title = title
         private set
-    var needsRender = true
+    private val wantsFrame = AtomicBoolean(true)
+
+    /**
+     * Whether the window wants a frame: set from any thread (what waits for a frame may wait on another), so it is set before
+     * the frame is asked for. Asked first, the frame could run before it was set and draw nothing, and the next asks, finding
+     * it set, would ask for none.
+     */
+    var needsRender: Boolean
+        get() = wantsFrame.load()
         private set(value) {
-            if (value && !field) windowFrames?.invoke()
-            field = value
+            if (wantsFrame.exchange(value) || !value) return
+            val paced = windowFrames
+            // Where no program paces the frames, [runWindows] draws them, and may be waiting for events.
+            if (paced != null) paced() else DesktopNativeMainThread.wake()
         }
     var disposed = false
         private set
